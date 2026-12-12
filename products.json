@@ -1,0 +1,13 @@
+{
+  "shop_name": "Мой магазин",
+  "currency": "₽",
+  "bot_username": "Gytfel_shop_bot",
+  "products": [
+    {"id": "tshirt", "name": "Футболка", "description": "Хлопок, унисекс", "price": 1200, "category": "Одежда", "emoji": "👕", "image": ""},
+    {"id": "hoodie", "name": "Худи", "description": "Тёплое, с капюшоном", "price": 3500, "category": "Одежда", "emoji": "🧥", "image": ""},
+    {"id": "cap", "name": "Кепка", "description": "Регулируемый размер", "price": 900, "category": "Аксессуары", "emoji": "🧢", "image": ""},
+    {"id": "bag", "name": "Шопер", "description": "Плотная ткань", "price": 700, "category": "Аксессуары", "emoji": "👜", "image": ""},
+    {"id": "mug", "name": "Кружка", "description": "Керамика, 350 мл", "price": 600, "category": "Для дома", "emoji": "☕", "image": ""},
+    {"id": "candle", "name": "Свеча", "description": "Соевый воск", "price": 800, "category": "Для дома", "emoji": "🕯️", "image": ""}
+  ]
+}
