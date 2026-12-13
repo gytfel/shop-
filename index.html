@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Магазин</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --card: var(--tg-theme-secondary-bg-color, #f1f2f4);
+    --text: var(--tg-theme-text-color, #16181c);
+    --hint: var(--tg-theme-hint-color, #7a7f87);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.4 -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif; padding: 20px 16px 104px; -webkit-font-smoothing: antialiased; }
+  h1 { font-size: 28px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; margin-bottom: 16px; }
+  button { font: inherit; border: 0; cursor: pointer; border-radius: 14px; transition: transform .12s, background .15s; }
+  button:active { transform: scale(.96); }
+  button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .primary { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+
+  /* категории */
+  #categories { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px 16px; padding: 8px 16px; scrollbar-width: none;
+    background: var(--bg); background: color-mix(in srgb, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+  #categories::-webkit-scrollbar { display: none; }
+  #categories button { background: var(--card); color: var(--text); padding: 9px 16px; border-radius: 999px; font-weight: 500; white-space: nowrap; }
+  #categories button.active { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+
+  /* карточки */
+  #grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .card { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 8px; background: var(--card); border-radius: 22px; padding: 8px 8px 12px; cursor: pointer; }
+  .card > .picture, .card > .name, .card > .desc { grid-column: 1 / -1; }
+  .card > .price { grid-column: 1; }
+  .card > :nth-child(5) { grid-column: 2; justify-self: end; }
+  .picture { aspect-ratio: 1; display: grid; place-items: center; font-size: 72px; border-radius: 16px; overflow: hidden; margin-bottom: 8px; background: var(--bg);
+    background: radial-gradient(circle at 30% 20%, color-mix(in srgb, var(--accent) 24%, var(--bg)), color-mix(in srgb, var(--accent) 7%, var(--bg)) 75%); }
+  .picture img { width: 100%; height: 100%; object-fit: cover; }
+  .name { font-weight: 700; padding: 0 6px; }
+  .desc { color: var(--hint); font-size: 13px; padding: 0 6px; }
+  .card .desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .price { font-weight: 800; font-size: 17px; padding: 6px 6px 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .add { width: 40px; height: 40px; padding: 0; font-size: 24px; line-height: 1; }
+  .stepper { display: flex; align-items: center; gap: 2px; border-radius: 14px; padding: 3px; background: var(--bg); background: color-mix(in srgb, var(--accent) 14%, var(--bg)); }
+  .stepper button { width: 34px; height: 34px; font-size: 20px; border-radius: 11px; }
+  .stepper span { min-width: 22px; text-align: center; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  /* нижняя кнопка корзины */
+  .bottom { position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); height: 56px; padding: 0 20px; border-radius: 18px; font-size: 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .25); box-shadow: 0 10px 28px color-mix(in srgb, var(--accent) 45%, transparent); }
+
+  /* корзина и страница товара */
+  #cart, #product, #pay { position: fixed; inset: 0; background: var(--bg); overflow-y: auto; padding: 20px 16px 104px; }
+  #back, #closeProduct, #closePay { background: none; color: var(--accent); padding: 0; margin-bottom: 14px; font-weight: 600; border-radius: 0; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; margin-bottom: 8px; background: var(--card); border-radius: 18px; }
+  .row .stepper { flex: none; }
+  #total { font-size: 20px; font-weight: 800; margin: 16px 0; text-align: right; font-variant-numeric: tabular-nums; }
+  input, textarea { width: 100%; font: inherit; font-size: 16px; color: var(--text); background: var(--card); border: 1.5px solid transparent; border-radius: 16px; padding: 14px; margin-bottom: 10px; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  #error { color: #d9434e; min-height: 20px; margin-bottom: 4px; }
+  #product .picture { font-size: 128px; max-height: 52vh; border-radius: 24px; margin-bottom: 18px; }
+  #product h1 { margin-bottom: 8px; }
+  #pCategory { display: inline-block; padding: 4px 12px; border-radius: 999px; background: var(--card); font-size: 13px; }
+  #product p { margin: 14px 0; white-space: pre-line; font-size: 16px; line-height: 1.5; }
+  #product .price { font-size: 28px; padding: 0; margin: 6px 0 20px; }
+  #product .add { width: 100%; height: 54px; font-size: 16px; }
+  #product .stepper { width: fit-content; }
+
+  #payTotal { font-size: 20px; font-weight: 800; margin-bottom: 18px; font-variant-numeric: tabular-nums; }
+  .method { width: 100%; height: 54px; margin-bottom: 10px; font-size: 16px; }
+  #payStatus { color: var(--hint); margin-top: 10px; }
+
+  /* загрузка и анимации */
+  .sk { aspect-ratio: .72; border-radius: 22px; background: var(--card); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .5; } }
+  .pop { animation: pop .25s ease; }
+  @keyframes pop { 40% { transform: scale(1.04); } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+
+<main id="shop">
+  <h1 id="title">Загрузка…</h1>
+  <nav id="categories"></nav>
+  <section id="grid"><div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div></section>
+  <button class="primary bottom" id="openCart" hidden></button>
+</main>
+
+<section id="cart" hidden>
+  <button id="back">← В каталог</button>
+  <h1>Корзина</h1>
+  <div id="items"></div>
+  <div id="total"></div>
+  <div id="error"></div>
+  <button class="primary bottom" id="send">Оформить заказ</button>
+</section>
+
+<section id="product" hidden>
+  <button id="closeProduct">← В каталог</button>
+  <div class="picture" id="pPicture"></div>
+  <h1 id="pName"></h1>
+  <div class="desc" id="pCategory"></div>
+  <p id="pDetails"></p>
+  <div class="price" id="pPrice"></div>
+  <div id="pAction"></div>
+</section>
+
+<section id="pay" hidden>
+  <button id="closePay">← В каталог</button>
+  <h1 id="payTitle"></h1>
+  <div id="payTotal"></div>
+  <div id="payMethods"></div>
+  <div id="payStatus"></div>
+</section>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+const $ = (id) => document.getElementById(id);
+const cart = {};            // id товара -> количество
+let catalog = null;
+let category = "Все";
+let opened = null;       // id открытого товара
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+const money = (n) => `${n.toLocaleString("ru-RU")} ${catalog.currency}`;
+const count = () => Object.values(cart).reduce((a, b) => a + b, 0);
+const total = () => catalog.products.reduce((sum, p) => sum + p.price * (cart[p.id] || 0), 0);
+
+function change(id, delta) {
+  cart[id] = Math.min(99, Math.max(0, (cart[id] || 0) + delta));
+  if (!cart[id]) delete cart[id];
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+  const bar = $("openCart"); bar.classList.remove("pop"); void bar.offsetWidth; bar.classList.add("pop");
+  render();
+}
+
+function stepper(id) {
+  return el("div", { className: "stepper" },
+    el("button", { className: "primary", textContent: "−", onclick: () => change(id, -1) }),
+    el("span", { textContent: cart[id] }),
+    el("button", { className: "primary", textContent: "+", onclick: () => change(id, 1) }));
+}
+
+function render() {
+  const categories = ["Все", ...new Set(catalog.products.map((p) => p.category))];
+  $("categories").replaceChildren(...categories.map((c) =>
+    el("button", { textContent: c, className: c === category ? "active" : "", onclick: () => { category = c; render(); } })));
+
+  const visible = catalog.products.filter((p) => category === "Все" || p.category === category);
+  $("grid").replaceChildren(...visible.map((p) => {
+    const picture = el("div", { className: "picture" },
+      p.image ? el("img", { src: p.image, alt: p.name }) : p.emoji);
+    const action = cart[p.id]
+      ? stepper(p.id)
+      : el("button", { className: "primary add", textContent: "+", title: "В корзину", ariaLabel: "В корзину", onclick: () => change(p.id, 1) });
+    return el("article", { className: "card", onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); } },
+      picture,
+      el("div", { className: "name", textContent: p.name }),
+      el("div", { className: "desc", textContent: p.description }),
+      el("div", { className: "price", textContent: money(p.price) }),
+      action);
+  }));
+
+  $("openCart").hidden = !count();
+  $("openCart").textContent = `Корзина: ${count()} шт. · ${money(total())}`;
+
+  $("items").replaceChildren(...catalog.products.filter((p) => cart[p.id]).map((p) =>
+    el("div", { className: "row" },
+      el("div", {},
+        el("div", { className: "name", textContent: p.name }),
+        el("div", { className: "desc", textContent: money(p.price * cart[p.id]) })),
+      stepper(p.id))));
+  $("total").textContent = `Итого: ${money(total())}`;
+
+  if (opened) fillProduct();
+  if (!count()) showCart(false);
+}
+
+function showCart(open) {
+  $("cart").hidden = !open;
+  $("shop").hidden = open || !!opened;
+}
+
+// tg.sendData работает только с кнопки клавиатуры, а её больше нет.
+// Поэтому заказ уходит ссылкой в бота, а имя и телефон бот спросит в чате.
+let viaMenu = true;
+
+async function api(path, body) {
+  const res = await fetch(catalog.api_url.replace(/\/$/, "") + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, initData: tg ? tg.initData : "" }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Ошибка сервера, попробуйте позже");
+  return data;
+}
+
+let payTimer = null;
+let payOrder = null;
+
+async function checkoutApi() {
+  $("send").disabled = true;
+  try {
+    showPay(await api("/api/order", {
+      items: Object.entries(cart).map(([id, qty]) => ({ id, qty })),
+    }));
+  } catch (e) {
+    $("error").textContent = e.message;
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+function showPay(order) {
+  payOrder = order;
+  $("payTitle").textContent = `Заказ №${order.id}`;
+  $("payTotal").textContent = `К оплате: ${money(order.total)}`;
+  $("payStatus").textContent = "Выберите способ оплаты";
+  $("payMethods").replaceChildren(...order.methods.map((m) =>
+    el("button", { className: "primary method", textContent: m.label, onclick: () => payWith(m.key) })));
+  $("pay").hidden = false;
+  $("cart").hidden = true;
+  clearInterval(payTimer);
+  payTimer = setInterval(checkPaid, 3000);
+}
+
+async function payWith(key) {
+  $("payStatus").textContent = "Создаём счёт…";
+  try {
+    const r = await api("/api/pay", { id: payOrder.id, method: key });
+    $("payStatus").textContent = "Оплатите по открывшейся ссылке. Когда оплата пройдёт, здесь появится подтверждение.";
+    if (r.kind === "telegram") tg.openTelegramLink(r.url); else tg.openLink(r.url);
+  } catch (e) {
+    $("payStatus").textContent = e.message;
+  }
+}
+
+async function checkPaid() {
+  try {
+    const r = await api("/api/status", { id: payOrder.id });
+    if (r.status === "paid") {
+      clearInterval(payTimer);
+      Object.keys(cart).forEach((id) => delete cart[id]);
+      render();
+      $("payMethods").replaceChildren();
+      $("payTotal").textContent = "";
+      $("payTitle").textContent = "✅ Оплата получена";
+      $("payStatus").textContent = "Спасибо! Мы скоро свяжемся с вами.";
+      if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+    } else if (r.status === "expired") {
+      clearInterval(payTimer);
+      $("payStatus").textContent = "Заказ закрыт по времени. Оформите новый.";
+    }
+  } catch (e) { /* связь моргнула, проверим на следующем шаге */ }
+}
+
+$("closePay").onclick = () => { clearInterval(payTimer); $("pay").hidden = true; $("shop").hidden = false; };
+
+function sendViaLink() {
+  const payload = "o_" + Object.entries(cart).map(([id, qty]) => `${id}-${qty}`).join("_");
+  if (payload.length > 64 || !catalog.bot_username) {
+    $("error").textContent = "Слишком много разных товаров в корзине (максимум около 6). Уберите часть и оформите её отдельным заказом.";
+    return;
+  }
+  tg.openTelegramLink(`https://t.me/${catalog.bot_username}?start=${payload}`);
+  tg.close();
+}
+
+function fillProduct() {
+  const p = catalog.products.find((x) => x.id === opened);
+  if (!p) { closeProduct(); return; }
+  $("pPicture").replaceChildren(p.image ? el("img", { src: p.image, alt: p.name }) : p.emoji);
+  $("pName").textContent = p.name;
+  $("pCategory").textContent = p.category;
+  $("pDetails").textContent = p.details || p.description;
+  $("pPrice").textContent = money(p.price);
+  $("pAction").replaceChildren(cart[p.id]
+    ? stepper(p.id)
+    : el("button", { className: "primary add", textContent: "В корзину", onclick: () => change(p.id, 1) }));
+}
+
+function showProduct(id) {
+  opened = id;
+  fillProduct();
+  $("product").hidden = false;
+  $("shop").hidden = true;
+  $("product").scrollTop = 0;
+  if (tg && tg.BackButton) tg.BackButton.show();
+}
+
+function closeProduct() {
+  opened = null;
+  $("product").hidden = true;
+  $("shop").hidden = false;
+  if (tg && tg.BackButton) tg.BackButton.hide();
+}
+
+$("closeProduct").onclick = closeProduct;
+if (tg && tg.BackButton) tg.BackButton.onClick(closeProduct);
+$("openCart").onclick = () => showCart(true);
+$("back").onclick = () => showCart(false);
+
+$("send").onclick = () => {
+  $("error").textContent = "";
+  if (!tg || tg.platform === "unknown") {
+    $("error").textContent = "Это предпросмотр. Оформить заказ можно, открыв магазин кнопкой Open в боте.";
+    return;
+  }
+  viaMenu ? sendViaLink() : checkoutApi();
+};
+
+fetch("products.json", { cache: "no-store" })
+  .then((r) => r.json())
+  .then((data) => {
+    catalog = data;
+    viaMenu = !data.api_url;   // есть адрес API: заказ и оплата идут внутри магазина
+    document.title = $("title").textContent = data.shop_name;
+    render();
+  })
+  .catch(() => { $("title").textContent = "Не удалось загрузить каталог"; });
+</script>
+</body>
+</html>
