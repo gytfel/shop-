@@ -5,6 +5,8 @@ import hmac
 import html
 import json
 import logging
+import math
+import os
 import re
 import secrets
 import time
@@ -24,7 +26,7 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, CallbackQ
                            Message, ReplyKeyboardRemove, WebAppInfo)
 
 from config import (ADMIN_ID, API_PORT, BOT_TOKEN, CRYPTOPAY_API, CRYPTOPAY_TOKEN, DATA_DIR, GITHUB_BRANCH, GITHUB_REPO,
-                    GITHUB_TOKEN, PLATEGA_MERCHANT_ID, PLATEGA_METHODS, PLATEGA_SECRET, WEBAPP_URL, WEBHOOK_SECRET)
+                    GITHUB_TOKEN, PLATEGA_MERCHANT_ID, PLATEGA_METHODS, PLATEGA_SECRET, STARS_ON, STARS_RUB_RATE, WEBAPP_URL, WEBHOOK_SECRET)
 
 CATALOG_FILE = Path(__file__).with_name("products.json")
 dp = Dispatcher()
@@ -100,7 +102,7 @@ def build_order(data: dict, catalog: dict) -> tuple[str, int, list]:
         cost = product["price"] * qty
         total += cost
         items.append({"id": item["id"], "name": product["name"], "qty": qty, "cost": cost,
-                      "stars": int(product.get("stars", 0)) * qty})
+                      "stars": int(product.get("stars") or 0) * qty})
         lines.append(f"• {html.escape(product['name'])} × {qty} = {cost} {currency}")
 
     if not lines:
@@ -110,19 +112,50 @@ def build_order(data: dict, catalog: dict) -> tuple[str, int, list]:
     return text, total, items
 
 
-# ---------- оплата: Platega и CryptoBot ----------
+# ---------- оплата: Platega, CryptoBot и Telegram Stars ----------
 
 PLATEGA_ON = bool(PLATEGA_MERCHANT_ID and PLATEGA_SECRET)
 CRYPTO_ON = bool(CRYPTOPAY_TOKEN)
-PAYMENTS_ON = PLATEGA_ON or CRYPTO_ON
 WEBHOOK_ON = bool(WEBHOOK_SECRET)
 PAY_CURRENCY = "RUB"       # цены в products.json считаются рублями
 PAY_SIGN = "₽"             # как показываем сумму людям
 ORDER_TTL = 24 * 3600      # неоплаченный заказ закрывается через сутки
 PLATEGA_URL = "https://app.platega.io"
 ORDERS_FILE = Path(DATA_DIR) / "orders.json"
+SETTINGS_FILE = Path(DATA_DIR) / "settings.json"
 STATE = {"username": ""}   # имя бота, нужно для ссылки возврата после оплаты
 orders: dict[str, dict] = {}
+settings: dict = {}
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_settings() -> None:
+    try:
+        if SETTINGS_FILE.exists():
+            settings.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        logging.exception("Не удалось прочитать %s", SETTINGS_FILE)
+
+
+def save_settings() -> None:
+    try:
+        write_json(SETTINGS_FILE, settings)
+    except Exception:
+        logging.exception("Не удалось сохранить настройки в %s", SETTINGS_FILE)
+
+
+def stars_enabled() -> bool:
+    return bool(settings.get("stars_on", STARS_ON))
+
+
+def current_stars_rate() -> float:
+    return max(0.01, float(settings.get("stars_rate", STARS_RUB_RATE)))
 
 
 def parse_methods(raw: str) -> list[tuple[int, str]]:
@@ -139,9 +172,14 @@ METHOD_LABELS = {"crypto": "CryptoBot", "stars": "Telegram Stars", **{f"pl{code}
 
 
 def stars_total(items: list) -> int:
-    """Цена заказа в Stars. 0, если хотя бы у одного товара не задано поле stars."""
-    ok = bool(items) and all(i.get("stars", 0) > 0 for i in items)
-    return sum(i["stars"] for i in items) if ok else 0
+    """Цена заказа в Stars: явное поле stars (если задано) или автоматический пересчёт из рублей."""
+    if not stars_enabled() or not items:
+        return 0
+    fixed = sum(i["stars"] for i in items if i.get("stars", 0) > 0)
+    unpriced_rub = sum(i["cost"] for i in items if not i.get("stars", 0))
+    if unpriced_rub > 0:
+        fixed += max(1, math.ceil(unpriced_rub / current_stars_rate()))
+    return fixed
 
 
 def methods_for(order: dict) -> list[tuple[str, str]]:
@@ -166,8 +204,7 @@ def load_orders() -> None:
 
 def save_orders() -> None:
     try:
-        ORDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        ORDERS_FILE.write_text(json.dumps(orders, ensure_ascii=False), encoding="utf-8")
+        write_json(ORDERS_FILE, orders)
     except Exception:
         logging.exception("Не удалось сохранить заказы в %s: после перезапуска неоплаченные заказы потеряются", ORDERS_FILE)
 
@@ -269,8 +306,7 @@ def load_delivery() -> None:
 
 def save_delivery() -> None:
     try:
-        DELIVERY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        DELIVERY_FILE.write_text(json.dumps(delivery, ensure_ascii=False), encoding="utf-8")
+        write_json(DELIVERY_FILE, delivery)
     except Exception:
         logging.exception("Не удалось сохранить выдачу в %s", DELIVERY_FILE)
 
@@ -321,6 +357,8 @@ async def mark_paid(bot: Bot, order: dict, method: str) -> None:
     save_orders()
     save_delivery()
     via = METHOD_LABELS.get(method, method)
+    if method == "stars" and order.get("stars"):
+        via = f"{via} · {order['stars']} ⭐"
     notes = ""
     if manual:
         notes += f"\n\n⚠️ <b>Выдайте вручную:</b> {html.escape('; '.join(manual))}"
@@ -349,7 +387,10 @@ def stats_text(now: float | None = None) -> str:
     lines = ["📊 <b>Статистика</b>"]
     for label, secs in (("24 часа", 86400), ("7 дней", 7 * 86400), ("30 дней", 30 * 86400), ("всё время", None)):
         chosen = [o for o in paid if secs is None or now - when(o) <= secs]
-        lines.append(f"{label}: {len(chosen)} зак. · {sum(o['total'] for o in chosen)} {PAY_SIGN}")
+        rub = sum(o["total"] for o in chosen if o.get("paid_via") != "stars")
+        stars = sum(o.get("stars", 0) for o in chosen if o.get("paid_via") == "stars")
+        sums = [s for s in (f"{rub} {PAY_SIGN}" if rub or not stars else "", f"{stars} ⭐" if stars else "") if s]
+        lines.append(f"{label}: {len(chosen)} зак. · {' + '.join(sums)}")
     top: dict[str, list[int]] = {}
     for o in paid:
         if now - when(o) <= 30 * 86400:
@@ -365,20 +406,28 @@ def stats_text(now: float | None = None) -> str:
     return "\n".join(lines)
 
 
-CHECK_LOCK = asyncio.Lock()
+ORDER_LOCKS: dict[str, asyncio.Lock] = {}
 HOOK_DELAYS = (0, 4)   # по сигналу проверяем сразу и ещё раз через 4 с: платёжка может обновить статус с задержкой
 BACKGROUND: set = set()
 
 
+def order_lock(order_id: str) -> asyncio.Lock:
+    return ORDER_LOCKS.setdefault(order_id, asyncio.Lock())
+
+
 async def check_pending(bot: Bot) -> None:
-    """Проверяет все неоплаченные заказы. Замок не даёт двум проверкам выдать один заказ дважды."""
-    async with CHECK_LOCK:
-        for order in list(orders.values()):
+    """Проверяет все неоплаченные заказы. Замок на заказ не даёт двум проверкам выдать один заказ дважды."""
+    for order in list(orders.values()):
+        if order["status"] != "pending":
+            continue
+        async with order_lock(order["id"]):
             if order["status"] != "pending":
                 continue
             if time.time() - order["created"] > ORDER_TTL:
                 order["status"] = "expired"
                 save_orders()
+                continue
+            if not order.get("pay"):
                 continue
             method = await order_paid_via(order)
             if method and order["status"] == "pending":
@@ -426,13 +475,13 @@ def stars_text(order: dict) -> str:
 async def stars_link(bot: Bot, order: dict) -> str:
     """Ссылка на счёт в Stars для мини-аппа (tg.openInvoice)."""
     return await bot.create_invoice_link(title=f"Заказ №{order['id']}", description=stars_text(order), payload=order["id"],
-                                         currency="XTR", prices=stars_prices(order))
+                                         provider_token="", currency="XTR", prices=stars_prices(order))
 
 
 async def send_stars_invoice(bot: Bot, chat_id: int, order: dict) -> None:
     """Счёт в Stars сообщением в чате."""
     await bot.send_invoice(chat_id, title=f"Заказ №{order['id']}", description=stars_text(order), payload=order["id"],
-                           currency="XTR", prices=stars_prices(order))
+                           provider_token="", currency="XTR", prices=stars_prices(order))
 
 
 def pay_keyboard(order: dict) -> InlineKeyboardMarkup:
@@ -470,6 +519,8 @@ async def place_order(message: Message, bot: Bot, data: dict) -> None:
         return
 
     order_id = secrets.token_hex(3)
+    while order_id in orders:
+        order_id = secrets.token_hex(3)
     orders[order_id] = {"id": order_id, "user_id": buyer.id, "who": who, "text": order, "total": total, "items": items, "stars": stars_total(items),
                         "status": "pending", "created": time.time(), "pay": []}
     save_orders()
@@ -523,7 +574,8 @@ def own_order(body: dict, user: dict) -> dict | None:
 
 
 async def api_health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "payments": PAYMENTS_ON})
+    return web.json_response({"ok": True, "payments": PLATEGA_ON or CRYPTO_ON or stars_enabled(),
+                              "stars": stars_enabled(), "platega": PLATEGA_ON, "crypto": CRYPTO_ON})
 
 
 async def api_order(request: web.Request) -> web.Response:
@@ -537,17 +589,20 @@ async def api_order(request: web.Request) -> web.Response:
         return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
     except (ValueError, KeyError, TypeError, OverflowError):
         return json_error("Не удалось прочитать корзину. Обновите магазин и попробуйте ещё раз.")
-    if not methods_for({"stars": stars_total(items)}):
+    stars = stars_total(items)
+    if not methods_for({"stars": stars}):
         return json_error("Оплата ещё не настроена.", 503)
     name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
     who = f'<a href="tg://user?id={user["id"]}">{html.escape(name) or user["id"]}</a> (ID <code>{user["id"]}</code>)'
     if user.get("username"):
         who += f" (@{user['username']})"
     order_id = secrets.token_hex(3)
-    orders[order_id] = {"id": order_id, "user_id": user["id"], "who": who, "text": text, "total": total, "items": items, "stars": stars_total(items),
+    while order_id in orders:
+        order_id = secrets.token_hex(3)
+    orders[order_id] = {"id": order_id, "user_id": user["id"], "who": who, "text": text, "total": total, "items": items, "stars": stars,
                         "status": "pending", "created": time.time(), "pay": []}
     save_orders()
-    return web.json_response({"id": order_id, "total": total,
+    return web.json_response({"id": order_id, "total": total, "stars": stars,
                               "methods": [{"key": k, "label": label} for k, label in methods_for(orders[order_id])]})
 
 
@@ -606,11 +661,15 @@ async def api_my(request: web.Request) -> web.Response:
     for o in mine:
         paid = o["status"] == "paid"
         delivered = o.get("delivered", []) if paid else []
-        rows.append({"id": o["id"], "status": o["status"], "total": o["total"],
-                     "date": int(o.get("paid_at", o["created"])),
-                     "items": [{"name": i["name"], "qty": i["qty"]} for i in o.get("items", [])],
-                     "access": [plain(p["v"]) for p in delivered if p["t"] == "text"],
-                     "files": sum(1 for p in delivered if p["t"] == "file")})
+        row = {"id": o["id"], "status": o["status"], "total": o["total"], "stars": o.get("stars", 0),
+               "paid_via": o.get("paid_via", ""),
+               "date": int(o.get("paid_at", o["created"])),
+               "items": [{"name": i["name"], "qty": i["qty"]} for i in o.get("items", [])],
+               "access": [plain(p["v"]) for p in delivered if p["t"] == "text"],
+               "files": sum(1 for p in delivered if p["t"] == "file")}
+        if o["status"] == "pending":
+            row["methods"] = [{"key": k, "label": label} for k, label in methods_for(o)]
+        rows.append(row)
     return web.json_response({"orders": rows})
 
 
@@ -684,6 +743,7 @@ async def admin_help(message: Message) -> None:
         "/keys <code>id</code> — добавить ключи (каждый с новой строки)\n"
         "/file <code>id</code> — прикрепить файл к товару\n"
         "/refund <code>номер</code> — отметить возврат\n"
+        "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
         "/webhooks — адреса для мгновенного подтверждения оплаты\n"
         "/add — добавить товар\n"
         "/price <code>id цена</code> — изменить цену\n"
@@ -705,9 +765,46 @@ async def list_products(message: Message) -> None:
 async def list_orders(message: Message) -> None:
     icons = {"paid": "✅", "pending": "⏳", "expired": "❌", "refunded": "↩️"}
     recent = sorted(orders.values(), key=lambda o: o["created"], reverse=True)[:10]
-    lines = [f"{icons.get(o['status'], '•')} №{o['id']} · {o['total']} {PAY_SIGN} · "
-             f"{time.strftime('%d.%m %H:%M', time.localtime(o['created']))}" for o in recent]
+    lines = []
+    for o in recent:
+        amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
+        lines.append(f"{icons.get(o['status'], '•')} №{o['id']} · {amt} · {time.strftime('%d.%m %H:%M', time.localtime(o['created']))}")
     await message.answer("\n".join(lines) or "Заказов с оплатой пока нет.")
+
+
+@admin.message(Command("starsrate"))
+async def cmd_starsrate(message: Message, command: CommandObject) -> None:
+    arg = (command.args or "").strip().lower()
+    if not arg:
+        state = "включены" if stars_enabled() else "выключены"
+        await message.answer(
+            f"⭐ Telegram Stars: <b>{state}</b>\n"
+            f"Текущий курс: <b>1 ⭐ = {current_stars_rate():g} {PAY_SIGN}</b>\n\n"
+            "Изменить курс: <code>/starsrate 2</code> или <code>/starsrate 1.8</code>\n"
+            "Выключить / включить: <code>/starsrate off</code> / <code>/starsrate on</code>"
+        )
+        return
+    if arg in ("off", "0", "выкл"):
+        settings["stars_on"] = False
+        save_settings()
+        await message.answer("Telegram Stars выключены в выборе оплаты.")
+        return
+    if arg in ("on", "вкл"):
+        settings["stars_on"] = True
+        save_settings()
+        await message.answer(f"⭐ Telegram Stars включены (1 ⭐ = {current_stars_rate():g} {PAY_SIGN}).")
+        return
+    try:
+        rate = float(arg.replace(",", "."))
+        if not 0.01 <= rate <= 10000:
+            raise ValueError
+    except ValueError:
+        await message.answer("Формат: <code>/starsrate 2</code> (рублей за 1 ⭐), или <code>off</code>/<code>on</code>.")
+        return
+    settings["stars_rate"] = rate
+    settings["stars_on"] = True
+    save_settings()
+    await message.answer(f"✅ Курс Stars сохранён: <b>1 ⭐ = {rate:g} {PAY_SIGN}</b>.")
 
 
 class AddFile(StatesGroup):
@@ -784,11 +881,13 @@ async def cmd_keys(message: Message, command: CommandObject) -> None:
         return
     cfg = delivery.setdefault(pid, {})
     if keys == ["clear"]:
-        cfg["keys"] = []
+        cfg.pop("keys", None)
     elif keys:
         cfg.setdefault("keys", []).extend(keys)
     save_delivery()
-    await message.answer(f"✅ Ключей в наличии: {len(cfg.get('keys') or [])}. Они хранятся только на сервере.")
+    left = stock_of(pid)
+    await message.answer("✅ Ключи убраны (товар без ограничения по остатку)." if left is None
+                         else f"✅ Ключей в наличии: {left}. Они хранятся только на сервере.")
 
 
 @admin.message(Command("file"))
@@ -1124,7 +1223,17 @@ async def pre_checkout(query: PreCheckoutQuery) -> None:
     order = orders.get(query.invoice_payload)
     ok = bool(order and order["status"] == "pending" and order["user_id"] == query.from_user.id
               and query.currency == "XTR" and query.total_amount == order.get("stars"))
-    await query.answer(ok=ok, error_message=None if ok else "Заказ закрыт или не найден. Оформите его заново.")
+    err = "Заказ закрыт или не найден. Оформите его заново."
+    if ok:
+        asked: dict[str, int] = {}
+        for item in order.get("items", []):
+            asked[item["id"]] = asked.get(item["id"], 0) + int(item["qty"])
+            stock = stock_of(item["id"])
+            if stock is not None and asked[item["id"]] > stock:
+                ok = False
+                err = f"К сожалению, «{item['name']}» закончился. Обновите корзину."
+                break
+    await query.answer(ok=ok, error_message=None if ok else err)
 
 
 @user.message(F.successful_payment)
@@ -1145,9 +1254,9 @@ async def stars_paid(message: Message, bot: Bot) -> None:
         except Exception:
             logging.exception("Не удалось уведомить админа о лишней оплате Stars")
         return
-    order["stars_charge"] = payment.telegram_payment_charge_id
-    async with CHECK_LOCK:
+    async with order_lock(order["id"]):
         if order["status"] == "pending":
+            order["stars_charge"] = payment.telegram_payment_charge_id
             await mark_paid(bot, order, "stars")
 
 
@@ -1168,16 +1277,17 @@ async def fallback(message: Message) -> None:
 # ---------- запуск ----------
 
 async def main() -> None:
+    load_settings()
     if not BOT_TOKEN:
         raise SystemExit("Не задан BOT_TOKEN. Впишите его в /etc/shopbot.env (см. README)")
     if not WEBAPP_URL.startswith("https://"):
         raise SystemExit("WEBAPP_URL должен начинаться с https:// (см. /etc/shopbot.env)")
     if not GITHUB_TOKEN:
         logging.warning("GITHUB_TOKEN не задан: команды /add, /price, /delete работать не будут")
-    if not PAYMENTS_ON:
-        logging.warning("Platega и CryptoBot не настроены: оплата только Stars (у товара должно быть поле stars), иначе заказ сразу уходит админу")
-    elif not WEBHOOK_ON:
-        logging.info("WEBHOOK_SECRET не задан: оплата подтверждается проверкой раз в 20 секунд")
+    if not (PLATEGA_ON or CRYPTO_ON or stars_enabled()):
+        logging.warning("Способы оплаты не настроены: заказ сразу уходит админу")
+    elif not WEBHOOK_ON and (PLATEGA_ON or CRYPTO_ON):
+        logging.info("WEBHOOK_SECRET не задан: Platega/CryptoBot проверяются раз в 20 секунд")
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     STATE["username"] = (await bot.get_me()).username
@@ -1195,6 +1305,7 @@ async def main() -> None:
         BotCommand(command="keys", description="Добавить ключи"),
         BotCommand(command="file", description="Прикрепить файл к товару"),
         BotCommand(command="refund", description="Отметить возврат"),
+        BotCommand(command="starsrate", description="Курс Stars и вкл/выкл"),
         BotCommand(command="webhooks", description="Адреса для вебхуков оплаты"),
         BotCommand(command="add", description="Добавить товар"),
         BotCommand(command="price", description="Изменить цену"),
