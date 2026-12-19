@@ -36,3 +36,10 @@ CRYPTOPAY_API = os.getenv("CRYPTOPAY_API", "https://pay.crypt.bot/api")
 
 # Папка, где бот хранит заказы (вне репозитория), нужна для отслеживания оплат.
 DATA_DIR = os.getenv("DATA_DIR", "/var/lib/shopbot")
+
+# Локальный порт API для мини-аппа (наружу его открывает Caddy по HTTPS, см. инструкцию).
+API_PORT = int(os.getenv("API_PORT", "8080"))
+
+# Секрет для мгновенного подтверждения оплаты (вебхуки Platega и CryptoBot).
+# Любая длинная случайная строка из букв и цифр, например: openssl rand -hex 24
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
