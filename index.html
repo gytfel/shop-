@@ -22,6 +22,8 @@
   .hero { overflow: hidden; border-radius: 26px; padding: 20px 18px 14px; margin-bottom: 14px; border: 1px solid var(--line);
     background: radial-gradient(120% 90% at 88% 0%, rgba(255,122,61,.38), transparent 60%), linear-gradient(160deg, #241f2b, #17141b); }
   .hero .ico { font-size: 62px; line-height: 1; filter: drop-shadow(0 8px 22px rgba(255,122,61,.55)); }
+  .hero-pic { width: 100%; height: 152px; border-radius: 18px; overflow: hidden; margin-bottom: 12px; display: grid; place-items: center; font-size: 64px; background: rgba(0,0,0,.22); }
+  .hero-pic img { width: 100%; height: 100%; object-fit: cover; }
   .hero h1 { margin: 10px 0 4px; }
   .hero h1 small { color: var(--accent2); font-size: 17px; margin-left: 6px; white-space: nowrap; }
   .hero p { color: var(--hint); margin-bottom: 14px; }
@@ -39,7 +41,8 @@
   .chips { display: flex; gap: 10px; overflow-x: auto; margin: 0 -14px 18px; padding: 0 14px 4px; scrollbar-width: none; }
   .chips::-webkit-scrollbar { display: none; }
   .chip { flex: none; min-width: 72px; max-width: 96px; text-align: center; font-size: 12px; color: var(--hint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chip i { display: grid; place-items: center; width: 72px; height: 72px; margin: 0 auto 6px; border-radius: 22px; background: var(--card); border: 1px solid var(--line); font-style: normal; font-size: 32px; }
+  .chip i { display: grid; place-items: center; width: 72px; height: 72px; margin: 0 auto 6px; border-radius: 22px; background: var(--card); border: 1px solid var(--line); font-style: normal; font-size: 32px; overflow: hidden; }
+  .chip i img { width: 100%; height: 100%; object-fit: cover; }
   .chip.on { color: var(--text); }
   .chip.on i { background: var(--accent); border-color: var(--accent); color: #1a0f08; }
   .chip.chip-all.on i { font-weight: 800; font-size: 18px; }
@@ -92,6 +95,8 @@
   .order code { display: block; margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: var(--bg); font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; user-select: all; }
   .order .primary { margin-top: 10px; padding: 10px 16px; border-radius: 12px; }
   .order .ghost { margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: var(--card2); color: var(--text); font-size: 13px; font-weight: 600; }
+  .order-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .order-actions button { margin-top: 0 !important; }
 
   /* страница товара, корзина, оплата */
   .sheet { position: fixed; z-index: 30; inset: 0; overflow-y: auto; padding: 16px 14px calc(100px + env(safe-area-inset-bottom)); background: var(--bg); }
@@ -107,7 +112,10 @@
   #product .price { padding: 0; margin: 6px 0 18px; font-size: 28px; }
   #product .add { width: 100%; height: 54px; font-size: 16px; }
   #product .stepper { width: fit-content; }
+  .p-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .p-actions .primary { flex: 1; min-width: 160px; height: 46px; padding: 0 18px; font-size: 15px; }
   .method { width: 100%; height: 54px; margin-bottom: 10px; font-size: 16px; }
+  .method-ghost { width: 100%; height: 46px; margin-top: 4px; font-size: 14px; color: var(--hint); background: var(--card); border: 1px solid var(--line); }
   #payTotal { margin-bottom: 18px; font-size: 20px; font-weight: 800; }
   #payStatus { margin-top: 10px; color: var(--hint); }
 
@@ -193,6 +201,14 @@ const count = () => Object.values(cart).reduce((a, b) => a + b, 0);
 const total = () => catalog.products.reduce((sum, p) => sum + p.price * (cart[p.id] || 0), 0);
 const categories = () => [...new Set(catalog.products.map((p) => p.category))];
 const iconOf = (c) => (catalog.category_icons && catalog.category_icons[c]) || (catalog.products.find((p) => p.category === c) || {}).emoji || "🛍";
+const isImg = (v) => typeof v === "string" && (/^(https?:\/\/|images\/|\/)/i.test(v) || /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(v));
+
+function picNode(src, fallback, alt) {
+  if (!src) return document.createTextNode(fallback || "🛍");
+  const img = el("img", { src, alt: alt || "" });
+  img.onerror = () => img.replaceWith(document.createTextNode(fallback || "🛍"));
+  return img;
+}
 
 function change(id, delta) {
   cart[id] = Math.min(stockOf(id), Math.max(0, (cart[id] || 0) + delta));
@@ -216,7 +232,7 @@ function action(p, wide) {
 }
 
 const card = (p) => el("article", { className: "card", onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); } },
-  el("div", { className: "pic" }, p.image ? el("img", { src: p.image, alt: p.name }) : (p.emoji || "🛍")),
+  el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name)),
   el("div", { className: "name", textContent: p.name }),
   el("div", { className: "desc", textContent: p.description }),
   el("div", { className: "price" }, money(p.price)),
@@ -230,8 +246,13 @@ function renderHero() {
   const title = b.title || (best ? best.name : catalog.shop_name);
   const text = b.text || (best ? best.description : "");
   const from = !b.title && best ? el("small", { textContent: `от ${money(best.price)}` }) : "";
+  const heroImg = b.title ? b.image : (best && best.image);
+  const heroEmoji = b.icon || (best && best.emoji) || "🛍";
+  const top = heroImg
+    ? el("div", { className: "hero-pic" }, picNode(heroImg, heroEmoji, title))
+    : el("div", { className: "ico", textContent: heroEmoji });
   $("hero").replaceChildren(
-    el("div", { className: "ico", textContent: b.icon || (best && best.emoji) || "🛍" }),
+    top,
     el("h1", {}, title, from),
     el("p", { textContent: text }),
     el("button", { className: "primary go", textContent: b.button || "Выбрать →", onclick: () => {
@@ -240,21 +261,25 @@ function renderHero() {
     } }),
     el("div", { className: "feat" }, ...cats.map((name, i) => {
       const min = Math.min(...catalog.products.filter((p) => p.category === name).map((p) => p.price));
-      return el("button", { className: i === feat ? "on" : "", onclick: () => { feat = i; renderHero(); } },
-        el("b", { textContent: name }), el("small", { textContent: `от ${money(min)}` }));
+      const active = b.title ? category === name : i === feat;
+      return el("button", { className: active ? "on" : "", onclick: () => {
+        feat = i;
+        if (b.title) { category = name; renderHero(); renderChips(); renderGrid(); $("grid").scrollIntoView({ behavior: "smooth" }); }
+        else renderHero();
+      } }, el("b", { textContent: name }), el("small", { textContent: `от ${money(min)}` }));
     })));
 }
 
 function renderChips() {
-  const chip = (name, icon, on, cls = "") => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderChips(); renderGrid(); } },
-    el("i", { textContent: icon }), name === "Все" ? `Все (${catalog.products.length})` : name);
+  const chip = (name, icon, on, cls = "") => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(); } },
+    el("i", {}, isImg(icon) ? picNode(icon, "🛍", name) : icon), name === "Все" ? `Все (${catalog.products.length})` : name);
   $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...categories().map((c) => chip(c, iconOf(c), category === c)));
 }
 
 function renderGrid() {
   const q = query;
   const list = catalog.products.filter((p) => (category === "Все" || p.category === category)
-    && (!q || `${p.name} ${p.description}`.toLowerCase().includes(q)));
+    && (!q || `${p.name} ${p.description} ${p.details || ""} ${p.category}`.toLowerCase().includes(q)));
   $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : category);
   $("grid").replaceChildren(...(list.length ? list.map(card)
     : [el("div", { className: "panel", style: "grid-column:1/-1" }, el("h3", { textContent: "Ничего не нашли" }), el("p", { textContent: "Попробуйте другой запрос или категорию." }))]));
@@ -294,12 +319,18 @@ function syncBack() {
 function fillProduct() {
   const p = catalog.products.find((x) => x.id === opened);
   if (!p) { closeProduct(); return; }
-  $("pPicture").replaceChildren(p.image ? el("img", { src: p.image, alt: p.name }) : (p.emoji || "🛍"));
+  $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name));
   $("pName").textContent = p.name;
   $("pCategory").textContent = p.category;
   $("pDetails").textContent = p.details || p.description;
   $("pPrice").replaceChildren(money(p.price));
-  $("pAction").replaceChildren(action(p, true));
+  if (cart[p.id]) {
+    $("pAction").replaceChildren(el("div", { className: "p-actions" },
+      action(p, true),
+      el("button", { className: "primary", textContent: `В корзину (${count()}) →`, onclick: () => { closeProduct(); showCart(true); } })));
+  } else {
+    $("pAction").replaceChildren(action(p, true));
+  }
 }
 function showProduct(id) {
   opened = id; fillProduct();
@@ -345,13 +376,27 @@ async function checkoutApi() {
   }
 }
 
+function refreshStock() {
+  if (!catalog || !catalog.api_url) return;
+  fetch(catalog.api_url.replace(/\/$/, "") + "/api/stock").then((r) => r.json())
+    .then((stock) => { catalog.stock = stock; render(); }).catch(() => {});
+}
+
+async function cancelOrder(id) {
+  await api("/api/cancel", { id });
+  refreshStock();
+}
+
 function showPay(order) {
   payOrder = order;
   $("payTitle").textContent = `Заказ №${order.id}`;
   $("payTotal").textContent = `К оплате: ${money(order.total)}`;
   $("payStatus").textContent = "Выберите способ оплаты";
-  $("payMethods").replaceChildren(...order.methods.map((m) =>
-    el("button", { className: "primary method", textContent: m.label, onclick: () => payWith(m.key) })));
+  $("payMethods").replaceChildren(
+    ...order.methods.map((m) => el("button", { className: "primary method", textContent: m.label, onclick: () => payWith(m.key) })),
+    el("button", { className: "method-ghost", textContent: "Отменить заказ", onclick: async () => {
+      try { await cancelOrder(order.id); closePay(); } catch (e) { $("payStatus").textContent = e.message; }
+    } }));
   $("pay").hidden = false;
   $("cart").hidden = true;
   syncBack();
@@ -393,6 +438,7 @@ async function checkPaid() {
       clearInterval(payTimer);
       Object.keys(cart).forEach((id) => delete cart[id]);
       render();
+      refreshStock();
       $("payMethods").replaceChildren(el("button", { className: "primary method", textContent: "Мои покупки →", onclick: () => { closePay(); setTab("cabinet"); } }));
       $("payTotal").textContent = "";
       $("payTitle").textContent = "✅ Оплата получена";
@@ -475,7 +521,7 @@ function renderCabinet() {
     return;
   }
   const access = mine.filter((o) => o.status === "paid" && (o.access.length || o.files));
-  const names = { paid: "оплачен", pending: "ждёт оплаты", expired: "закрыт", refunded: "возврат" };
+  const names = { paid: "оплачен", pending: "ждёт оплаты", expired: "закрыт", cancelled: "отменён", refunded: "возврат" };
   const date = (o) => new Date(o.date * 1000).toLocaleDateString("ru-RU");
   const title = (o) => o.items.map((i) => `${i.name} × ${i.qty}`).join(", ") || `Заказ ${o.id}`;
   const priceOf = (o) => o.paid_via === "stars" && o.stars ? `⭐ ${o.stars}` : money(o.total);
@@ -494,7 +540,10 @@ function renderCabinet() {
           el("div", { className: "ttl", textContent: title(o) }),
           el("div", { className: "meta", textContent: `№${o.id} · ${date(o)} · ${priceOf(o)} · ${names[o.status] || o.status}` }),
           o.status === "pending" && o.methods && o.methods.length
-            ? el("button", { className: "primary", textContent: "Оплатить", onclick: () => showPay({ id: o.id, total: o.total, methods: o.methods }) }) : ""))
+            ? el("div", { className: "order-actions" },
+                el("button", { className: "primary", textContent: "Оплатить", onclick: () => showPay({ id: o.id, total: o.total, methods: o.methods }) }),
+                el("button", { className: "ghost", textContent: "Отменить", onclick: async () => { try { await cancelOrder(o.id); loadCabinet(); } catch (e) {} } }))
+            : ""))
         : [panel("Заказов пока нет", "Оформите первый заказ на витрине.", "Перейти к витрине →", () => setTab("shop"))])));
 }
 
@@ -506,10 +555,7 @@ fetch("products.json", { cache: "no-store" })
     viaMenu = !data.api_url;   // есть адрес API: заказ и оплата идут внутри магазина
     document.title = data.shop_name;
     render();
-    if (data.api_url) {        // остатки товаров на ключах
-      fetch(data.api_url.replace(/\/$/, "") + "/api/stock").then((r) => r.json())
-        .then((stock) => { catalog.stock = stock; render(); }).catch(() => {});
-    }
+    refreshStock();
   })
   .catch(() => { $("hero").textContent = "Не удалось загрузить каталог"; });
 </script>
