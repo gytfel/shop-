@@ -2,6 +2,7 @@
   "shop_name": "Мой магазин",
   "currency": "₽",
   "bot_username": "Gytfel_shop_bot",
+  "api_url": "https://shopgytfel.duckdns.org",
   "products": [
     {"id": "tshirt", "name": "Футболка", "description": "Хлопок, унисекс", "price": 1200, "category": "Одежда", "emoji": "👕", "image": ""},
     {"id": "hoodie", "name": "Худи", "description": "Тёплое, с капюшоном", "price": 3500, "category": "Одежда", "emoji": "🧥", "image": ""},
