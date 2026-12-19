@@ -603,7 +603,7 @@ function renderCabinet() {
     return;
   }
   if (mine === null) {
-    box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в ботом.", "Открыть мои покупки", () => openBot("my")));
+    box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в боте.", "Открыть мои покупки", () => openBot("my")));
     return;
   }
   const access = mine.filter((o) => o.status === "paid" && (o.access.length || o.files));
