@@ -43,3 +43,9 @@ API_PORT = int(os.getenv("API_PORT", "8080"))
 # Секрет для мгновенного подтверждения оплаты (вебхуки Platega и CryptoBot).
 # Любая длинная случайная строка из букв и цифр, например: openssl rand -hex 24
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
+# Telegram Stars: включены по умолчанию как один из способов оплаты при оформлении заказа.
+# Чтобы отключить Stars, задайте STARS_ON=0 (или командой /starsrate off в боте).
+STARS_ON = os.getenv("STARS_ON", "1").lower() not in ("0", "false", "no", "off")
+# Сколько рублей в 1 Star при автоматическом пересчёте суммы заказа (можно менять командой /starsrate).
+STARS_RUB_RATE = float(os.getenv("STARS_RUB_RATE", "2.0"))
