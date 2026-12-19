@@ -54,9 +54,11 @@
   .card > .pic, .card > .name, .card > .desc { grid-column: 1 / -1; }
   .card > .price { grid-column: 1; }
   .card > :nth-child(5) { grid-column: 2; justify-self: end; }
-  .pic { aspect-ratio: 1; display: grid; place-items: center; font-size: 68px; border-radius: 16px; overflow: hidden; margin-bottom: 8px;
+  .pic { position: relative; aspect-ratio: 1; display: grid; place-items: center; font-size: 68px; border-radius: 16px; overflow: hidden; margin-bottom: 8px;
     background: radial-gradient(circle at 30% 20%, rgba(255,122,61,.28), rgba(255,122,61,.05) 75%), var(--card2); }
   .pic img { width: 100%; height: 100%; object-fit: cover; }
+  .fav-btn { position: absolute; top: 8px; right: 8px; z-index: 2; width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font-size: 16px; background: rgba(18,16,20,.68); border: 1px solid rgba(255,255,255,.14); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+  .fav-btn.on { background: rgba(255,122,61,.24); border-color: var(--accent); }
   .name { font-weight: 700; padding: 0 6px; }
   .desc { color: var(--hint); font-size: 13px; padding: 0 6px; }
   .card .desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -104,6 +106,11 @@
   .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; margin-bottom: 8px; border-radius: 18px; background: var(--card); border: 1px solid var(--line); }
   .row .stepper { flex: none; }
   #total { margin: 16px 0; font-size: 20px; font-weight: 800; text-align: right; font-variant-numeric: tabular-nums; }
+  .promo-box { display: flex; gap: 8px; margin-top: 12px; }
+  .promo-box input { flex: 1; min-width: 0; height: 46px; padding: 0 14px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 15px; text-transform: uppercase; outline: none; }
+  .promo-box button { height: 46px; padding: 0 16px; border-radius: 14px; font-size: 14px; white-space: nowrap; }
+  #promoMsg { min-height: 18px; margin-top: 6px; font-size: 13px; color: var(--ok); }
+  #promoMsg.bad { color: var(--bad); }
   #error { min-height: 20px; color: var(--bad); }
   #product .pic { font-size: 120px; max-height: 50vh; margin-bottom: 18px; border-radius: 24px; }
   #product h1 { margin: 8px 0 4px; }
@@ -163,6 +170,11 @@
   <button class="back" id="back">← Назад</button>
   <h1 style="margin-bottom:14px">Корзина</h1>
   <div id="items"></div>
+  <div class="promo-box" id="promoBox" hidden>
+    <input id="promoInput" placeholder="Промокод" autocomplete="off">
+    <button class="primary" id="promoBtn" type="button">Применить</button>
+  </div>
+  <div id="promoMsg"></div>
   <div id="total"></div>
   <div id="error"></div>
   <button class="primary bar" id="send">Оформить заказ</button>
@@ -185,9 +197,10 @@ if (tg) {
 
 const $ = (id) => document.getElementById(id);
 const cart = {};                 // id товара -> количество
+const favs = new Set((() => { try { return JSON.parse(localStorage.getItem("shop_favs") || "[]"); } catch (e) { return []; } })());
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null;
-let viaMenu = true, payTimer = null, payOrder = null;
+let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -210,11 +223,34 @@ function picNode(src, fallback, alt) {
   return img;
 }
 
+function saveFavs() {
+  try { localStorage.setItem("shop_favs", JSON.stringify([...favs])); } catch (e) {}
+}
+
+function toggleFav(id) {
+  if (favs.has(id)) favs.delete(id); else favs.add(id);
+  if (category === "__fav__" && !favs.size) category = "Все";
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+  saveFavs();
+  render();
+}
+
+function favBtn(id) {
+  return el("button", {
+    className: "fav-btn" + (favs.has(id) ? " on" : ""),
+    textContent: favs.has(id) ? "❤️" : "🤍",
+    title: "В избранное",
+    onclick: (e) => { e.stopPropagation(); toggleFav(id); },
+  });
+}
+
 function change(id, delta) {
   cart[id] = Math.min(stockOf(id), Math.max(0, (cart[id] || 0) + delta));
   if (!cart[id]) delete cart[id];
   if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
   const bar = $("openCart"); bar.classList.remove("pop"); void bar.offsetWidth; bar.classList.add("pop");
+  if (!count()) clearPromo();
+  else if (appliedPromo) applyPromoCode(appliedPromo.code, true);
   render();
 }
 
@@ -232,7 +268,7 @@ function action(p, wide) {
 }
 
 const card = (p) => el("article", { className: "card", onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); } },
-  el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name)),
+  el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name), favBtn(p.id)),
   el("div", { className: "name", textContent: p.name }),
   el("div", { className: "desc", textContent: p.description }),
   el("div", { className: "price" }, money(p.price)),
@@ -271,16 +307,17 @@ function renderHero() {
 }
 
 function renderChips() {
-  const chip = (name, icon, on, cls = "") => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(); } },
-    el("i", {}, isImg(icon) ? picNode(icon, "🛍", name) : icon), name === "Все" ? `Все (${catalog.products.length})` : name);
-  $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...categories().map((c) => chip(c, iconOf(c), category === c)));
+  const chip = (name, icon, on, cls = "", label = null) => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(); } },
+    el("i", {}, isImg(icon) ? picNode(icon, "🛍", name) : icon), label || (name === "Все" ? `Все (${catalog.products.length})` : name));
+  const extra = (favs.size || category === "__fav__") ? [chip("__fav__", "❤️", category === "__fav__", "", `Избранное (${favs.size})`)] : [];
+  $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...extra, ...categories().map((c) => chip(c, iconOf(c), category === c)));
 }
 
 function renderGrid() {
   const q = query;
-  const list = catalog.products.filter((p) => (category === "Все" || p.category === category)
+  const list = catalog.products.filter((p) => (category === "Все" || (category === "__fav__" ? favs.has(p.id) : p.category === category))
     && (!q || `${p.name} ${p.description} ${p.details || ""} ${p.category}`.toLowerCase().includes(q)));
-  $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : category);
+  $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : (category === "__fav__" ? "Избранное" : category));
   $("grid").replaceChildren(...(list.length ? list.map(card)
     : [el("div", { className: "panel", style: "grid-column:1/-1" }, el("h3", { textContent: "Ничего не нашли" }), el("p", { textContent: "Попробуйте другой запрос или категорию." }))]));
 }
@@ -293,7 +330,9 @@ function render() {
     el("div", { className: "row" },
       el("div", {}, el("div", { className: "name", textContent: p.name }), el("div", { className: "desc", textContent: money(p.price * cart[p.id]) })),
       stepper(p.id))));
-  $("total").textContent = `Итого: ${money(total())}`;
+  $("promoBox").hidden = viaMenu || !count();
+  const sum = appliedPromo ? appliedPromo.total : total();
+  $("total").textContent = appliedPromo ? `Итого со скидкой: ${money(sum)}` : `Итого: ${money(sum)}`;
   if (opened) fillProduct();
   if (!count()) showCart(false);
 }
@@ -319,7 +358,7 @@ function syncBack() {
 function fillProduct() {
   const p = catalog.products.find((x) => x.id === opened);
   if (!p) { closeProduct(); return; }
-  $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name));
+  $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name), favBtn(p.id));
   $("pName").textContent = p.name;
   $("pCategory").textContent = p.category;
   $("pDetails").textContent = p.details || p.description;
@@ -365,10 +404,56 @@ async function api(path, body) {
   return data;
 }
 
+function clearPromo() {
+  appliedPromo = null;
+  $("promoInput").value = "";
+  $("promoInput").disabled = false;
+  $("promoBtn").textContent = "Применить";
+  $("promoMsg").textContent = "";
+  $("promoMsg").className = "";
+}
+
+async function applyPromoCode(raw, silent = false) {
+  const code = (raw || "").trim().toUpperCase();
+  if (!code) { clearPromo(); render(); return; }
+  $("promoBtn").disabled = true;
+  try {
+    const r = await api("/api/promo", { code, items: Object.entries(cart).map(([id, qty]) => ({ id, qty })) });
+    appliedPromo = r;
+    $("promoInput").value = r.code;
+    $("promoInput").disabled = true;
+    $("promoBtn").textContent = "Убрать";
+    $("promoMsg").className = "";
+    $("promoMsg").textContent = `Промокод ${r.code} (${r.label}): скидка ${money(r.discount)}`;
+    render();
+  } catch (e) {
+    appliedPromo = null;
+    $("promoInput").disabled = false;
+    $("promoBtn").textContent = "Применить";
+    if (!silent) {
+      $("promoMsg").className = "bad";
+      $("promoMsg").textContent = e.message;
+    } else {
+      $("promoMsg").textContent = "";
+    }
+    render();
+  } finally {
+    $("promoBtn").disabled = false;
+  }
+}
+
+$("promoBtn").onclick = () => {
+  if (appliedPromo) { clearPromo(); render(); }
+  else applyPromoCode($("promoInput").value);
+};
+
 async function checkoutApi() {
   $("send").disabled = true;
   try {
-    showPay(await api("/api/order", { items: Object.entries(cart).map(([id, qty]) => ({ id, qty })) }));
+    showPay(await api("/api/order", {
+      items: Object.entries(cart).map(([id, qty]) => ({ id, qty })),
+      promo: appliedPromo ? appliedPromo.code : "",
+    }));
   } catch (e) {
     $("error").textContent = e.message;
   } finally {
@@ -437,6 +522,7 @@ async function checkPaid() {
     if (r.status === "paid") {
       clearInterval(payTimer);
       Object.keys(cart).forEach((id) => delete cart[id]);
+      clearPromo();
       render();
       refreshStock();
       $("payMethods").replaceChildren(el("button", { className: "primary method", textContent: "Мои покупки →", onclick: () => { closePay(); setTab("cabinet"); } }));
@@ -517,7 +603,7 @@ function renderCabinet() {
     return;
   }
   if (mine === null) {
-    box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в боте.", "Открыть мои покупки", () => openBot("my")));
+    box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в ботом.", "Открыть мои покупки", () => openBot("my")));
     return;
   }
   const access = mine.filter((o) => o.status === "paid" && (o.access.length || o.files));
