@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import html
@@ -19,7 +20,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommandScopeChat, MenuButtonWebApp,
@@ -36,40 +37,70 @@ admin.message.filter(F.from_user.id == ADMIN_ID)  # админские кома�
 
 # ---------- каталог: главный экземпляр лежит в GitHub ----------
 
+CATALOG_TTL = 60.0
+CATALOG_CACHE: dict = {"data": None, "sha": None, "ts": 0.0}
+
+
 async def gh(method: str, path: str, **kwargs) -> dict:
     headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
     async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as session:
         async with session.request(method, url, **kwargs) as resp:
-            data = await resp.json()
+            data = await resp.json(content_type=None)
             if resp.status >= 300:
-                raise RuntimeError(data.get("message", f"GitHub вернул {resp.status}"))
-            return data
+                msg = data.get("message", f"GitHub вернул {resp.status}") if isinstance(data, dict) else f"GitHub вернул {resp.status}"
+                raise RuntimeError(msg)
+            return data if isinstance(data, dict) else {}
 
 
-async def read_catalog() -> tuple[dict, str | None]:
-    """Каталог и sha файла. Без GITHUB_TOKEN или при ошибке читаем локальный products.json."""
+async def read_catalog(force: bool = False) -> tuple[dict, str | None]:
+    """Каталог и sha файла. Кэшируется на 60 с; при force=True всегда читает актуальный sha из GitHub."""
+    if not force and CATALOG_CACHE["data"] is not None and time.time() - CATALOG_CACHE["ts"] < CATALOG_TTL:
+        return copy.deepcopy(CATALOG_CACHE["data"]), CATALOG_CACHE["sha"]
     if GITHUB_TOKEN:
         try:
             data = await gh("GET", "products.json", params={"ref": GITHUB_BRANCH})
-            return json.loads(base64.b64decode(data["content"])), data["sha"]
+            parsed = json.loads(base64.b64decode(data["content"]))
+            CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": data["sha"], "ts": time.time()})
+            return parsed, data["sha"]
         except Exception:
             logging.exception("Не удалось прочитать products.json с GitHub")
-    return json.loads(CATALOG_FILE.read_text(encoding="utf-8")), None
+    parsed = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+    if not GITHUB_TOKEN:
+        CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": None, "ts": time.time()})
+    return parsed, None
 
 
-async def put_file(path: str, content: bytes, message: str, sha: str | None = None) -> None:
+async def put_file(path: str, content: bytes, message: str, sha: str | None = None) -> dict:
     body = {"message": message, "content": base64.b64encode(content).decode(), "branch": GITHUB_BRANCH}
     if sha:
         body["sha"] = sha
-    await gh("PUT", path, json=body)
+    return await gh("PUT", path, json=body)
+
+
+async def delete_file(path: str, message: str) -> None:
+    if not GITHUB_TOKEN or not path:
+        return
+    try:
+        info = await gh("GET", path, params={"ref": GITHUB_BRANCH})
+    except RuntimeError:
+        return
+    sha = info.get("sha")
+    if sha:
+        await gh("DELETE", path, json={"message": message, "sha": sha, "branch": GITHUB_BRANCH})
 
 
 async def save_catalog(catalog: dict, sha: str | None, message: str) -> None:
     if not sha:
         raise RuntimeError("нет доступа к GitHub, проверьте GITHUB_TOKEN и GITHUB_REPO")
     text = json.dumps(catalog, ensure_ascii=False, indent=2) + "\n"
-    await put_file("products.json", text.encode(), message, sha)
+    resp = await put_file("products.json", text.encode(), message, sha)
+    new_sha = (resp.get("content") or {}).get("sha") or sha
+    CATALOG_CACHE.update({"data": copy.deepcopy(catalog), "sha": new_sha, "ts": time.time()})
+    try:
+        CATALOG_FILE.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
 
 
 # ---------- заказы ----------
@@ -96,7 +127,7 @@ def build_order(data: dict, catalog: dict) -> tuple[str, int, list]:
         if not 1 <= qty <= 99:
             raise ValueError("недопустимое количество")
         asked[item["id"]] = asked.get(item["id"], 0) + qty
-        stock = stock_of(item["id"])
+        stock = available_stock(item["id"])
         if stock is not None and asked[item["id"]] > stock:
             raise OutOfStock(product["name"])
         cost = product["price"] * qty
@@ -120,6 +151,7 @@ WEBHOOK_ON = bool(WEBHOOK_SECRET)
 PAY_CURRENCY = "RUB"       # цены в products.json считаются рублями
 PAY_SIGN = "₽"             # как показываем сумму людям
 ORDER_TTL = 24 * 3600      # неоплаченный заказ закрывается через сутки
+RESERVE_TTL = 15 * 60      # мягкий резерв ключей на время оформления оплаты (15 мин)
 PLATEGA_URL = "https://app.platega.io"
 ORDERS_FILE = Path(DATA_DIR) / "orders.json"
 SETTINGS_FILE = Path(DATA_DIR) / "settings.json"
@@ -312,9 +344,30 @@ def save_delivery() -> None:
 
 
 def stock_of(pid: str) -> int | None:
-    """Сколько ключей осталось. None, если товар не на ключах (количество не ограничено)."""
+    """Сколько ключей осталось на складе. None, если товар не на ключах (количество не ограничено)."""
     keys = delivery.get(pid, {}).get("keys")
     return None if keys is None else len(keys)
+
+
+def reserved_of(pid: str, exclude_order_id: str | None = None, now: float | None = None) -> int:
+    """Сколько ключей сейчас в мягком резерве активными pending-заказами."""
+    now = now or time.time()
+    qty = 0
+    for o in orders.values():
+        if o["status"] != "pending" or o["id"] == exclude_order_id or now - o["created"] >= RESERVE_TTL:
+            continue
+        for item in o.get("items", []):
+            if item["id"] == pid:
+                qty += int(item["qty"])
+    return qty
+
+
+def available_stock(pid: str, exclude_order_id: str | None = None) -> int | None:
+    """Доступный остаток с учётом активных резервов."""
+    total_keys = stock_of(pid)
+    if total_keys is None:
+        return None
+    return max(0, total_keys - reserved_of(pid, exclude_order_id=exclude_order_id))
 
 
 def take_delivery(order: dict) -> tuple[list[dict], list[str]]:
@@ -685,13 +738,29 @@ async def api_resend(request: web.Request) -> web.Response:
 
 
 async def api_stock(request: web.Request) -> web.Response:
-    return web.json_response({pid: len(cfg["keys"]) for pid, cfg in delivery.items() if cfg.get("keys") is not None})
+    return web.json_response({pid: available_stock(pid) for pid, cfg in delivery.items() if cfg.get("keys") is not None})
+
+
+async def api_cancel(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    order = own_order(body, user)
+    if not order or order["status"] != "pending":
+        return json_error("Заказ не найден или уже закрыт.", 404)
+    async with order_lock(order["id"]):
+        if order["status"] != "pending":
+            return json_error("Заказ уже закрыт.", 409)
+        order["status"] = "cancelled"
+        save_orders()
+    return web.json_response({"ok": True})
 
 
 async def start_api() -> None:
     app = web.Application(middlewares=[cors], client_max_size=64 * 1024)
     app.add_routes([web.get("/api/health", api_health), web.post("/api/order", api_order),
                     web.post("/api/pay", api_pay), web.post("/api/status", api_status),
+                    web.post("/api/cancel", api_cancel),
                     web.get("/api/stock", api_stock),
                     web.post("/api/hook/{secret}/{kind}", api_hook),
                     web.post("/api/my", api_my), web.post("/api/resend", api_resend)])
@@ -729,7 +798,12 @@ class Add(StatesGroup):
     price = State()
     category = State()
     description = State()
+    details = State()
     picture = State()
+
+
+class AddPhoto(StatesGroup):
+    wait = State()
 
 
 @admin.message(Command("admin"))
@@ -738,6 +812,7 @@ async def admin_help(message: Message) -> None:
         "<b>Админ-панель</b>\n"
         "/products — список товаров и их id\n"
         "/orders — последние заказы и оплаты\n"
+        "/order <code>номер</code> — подробности заказа\n"
         "/stats — выручка и популярные товары\n"
         "/delivery — что выдаётся после оплаты; <code>/delivery id текст</code> задаёт текст\n"
         "/keys <code>id</code> — добавить ключи (каждый с новой строки)\n"
@@ -747,8 +822,12 @@ async def admin_help(message: Message) -> None:
         "/webhooks — адреса для мгновенного подтверждения оплаты\n"
         "/add — добавить товар\n"
         "/price <code>id цена</code> — изменить цену\n"
-        "/edit <code>id поле значение</code> — изменить товар (поля: название, описание, подробно, категория, эмодзи, цена, звёзды)\n"
+        "/edit <code>id поле значение</code> — изменить товар (название, описание, подробно, категория, эмодзи, цена, звёзды)\n"
+        "/photo <code>id</code> — сменить или убрать фото товара\n"
         "/delete <code>id</code> — удалить товар\n"
+        "/shopname <code>название</code> — название магазина\n"
+        "/banner — настроить верхний баннер витрины\n"
+        "/caticon <code>категория иконка</code> — иконка категории (эмодзи или фото)\n"
         "/cancel — отменить текущее действие"
     )
 
@@ -768,8 +847,35 @@ async def list_orders(message: Message) -> None:
     lines = []
     for o in recent:
         amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
-        lines.append(f"{icons.get(o['status'], '•')} №{o['id']} · {amt} · {time.strftime('%d.%m %H:%M', time.localtime(o['created']))}")
-    await message.answer("\n".join(lines) or "Заказов с оплатой пока нет.")
+        items = ", ".join(f"{i['name']} ×{i['qty']}" for i in o.get("items", []))[:45]
+        buyer = plain(o.get("who", "")).split(" (ID")[0].strip()
+        who_part = f" · {html.escape(buyer)}" if buyer else ""
+        items_part = f" · {html.escape(items)}" if items else ""
+        lines.append(f"{icons.get(o['status'], '•')} <code>{o['id']}</code> · {amt}{who_part}{items_part} · "
+                     f"{time.strftime('%d.%m %H:%M', time.localtime(o['created']))}")
+    await message.answer(("\n".join(lines) + "\n\nПодробности заказа: <code>/order номер</code>") if lines else "Заказов с оплатой пока нет.")
+
+
+@admin.message(Command("order"))
+async def order_details(message: Message, command: CommandObject) -> None:
+    oid = (command.args or "").strip().lstrip("№")
+    o = orders.get(oid)
+    if not o:
+        await message.answer("Формат: <code>/order номер</code>. Список заказов: /orders")
+        return
+    names = {"paid": "✅ оплачен", "pending": "⏳ ждёт оплаты", "expired": "❌ закрыт", "refunded": "↩️ возврат"}
+    via = METHOD_LABELS.get(o.get("paid_via", ""), o.get("paid_via", ""))
+    via_str = f" ({via})" if via else ""
+    amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
+    dt = time.strftime("%d.%m.%Y %H:%M", time.localtime(o.get("paid_at", o["created"])))
+    dlv = len(o.get("delivered") or [])
+    await message.answer(
+        f"🧾 <b>Заказ №{o['id']}</b> — {names.get(o['status'], o['status'])}{via_str}\n"
+        f"Сумма: <b>{amt}</b> · {dt}\n"
+        f"Покупатель: {o.get('who', '—')}\n\n"
+        f"{o.get('text', '')}\n\n"
+        f"Выдача: {'отправлено (' + str(dlv) + ' сообщ.)' if dlv else 'нет / вручную'}"
+    )
 
 
 @admin.message(Command("starsrate"))
@@ -951,7 +1057,7 @@ async def set_price(message: Message, command: CommandObject) -> None:
     if len(parts) != 2 or not parts[1].isdigit():
         await message.answer("Формат: /price id цена\nНапример: /price tshirt 1500")
         return
-    catalog, sha = await read_catalog()
+    catalog, sha = await read_catalog(force=True)
     product = next((p for p in catalog["products"] if p["id"] == parts[0]), None)
     if not product:
         await message.answer("Нет товара с таким id. Список: /products")
@@ -968,7 +1074,7 @@ async def set_price(message: Message, command: CommandObject) -> None:
 @admin.message(Command("delete"))
 async def delete_product(message: Message, command: CommandObject) -> None:
     pid = (command.args or "").strip()
-    catalog, sha = await read_catalog()
+    catalog, sha = await read_catalog(force=True)
     product = next((p for p in catalog["products"] if p["id"] == pid), None)
     if not product:
         await message.answer("Формат: /delete id\nСписок id: /products")
@@ -979,7 +1085,229 @@ async def delete_product(message: Message, command: CommandObject) -> None:
     except Exception as e:
         await message.answer(f"Не сохранилось: {html.escape(str(e))}")
         return
+    old_img = product.get("image", "")
+    if old_img.startswith("images/"):
+        try:
+            await delete_file(old_img, f"Удалено фото: {product['name']}")
+        except Exception:
+            logging.exception("Не удалось удалить фото %s из GitHub", old_img)
+    if pid in delivery:
+        delivery.pop(pid, None)
+        save_delivery()
     await message.answer(f"🗑 Удалено: {html.escape(product['name'])}")
+
+
+@admin.message(Command("photo"))
+async def photo_start(message: Message, command: CommandObject, state: FSMContext) -> None:
+    parts = (command.args or "").split()
+    catalog, _ = await read_catalog()
+    product = next((p for p in catalog["products"] if parts and p["id"] == parts[0]), None)
+    if not product:
+        await message.answer("Формат: <code>/photo id</code> (после этого пришлите фото). Убрать фото: <code>/photo id clear</code>")
+        return
+    if parts[1:] in (["clear"], ["-"]):
+        catalog, sha = await read_catalog(force=True)
+        product = next((p for p in catalog["products"] if p["id"] == parts[0]), None)
+        if not product:
+            await message.answer("Товар не найден.")
+            return
+        old_img = product.get("image", "")
+        product["image"] = ""
+        try:
+            await save_catalog(catalog, sha, f"Убрано фото: {product['name']}")
+        except Exception as e:
+            await message.answer(f"Не сохранилось: {html.escape(str(e))}")
+            return
+        if old_img.startswith("images/"):
+            try:
+                await delete_file(old_img, f"Удалено фото: {product['name']}")
+            except Exception:
+                logging.exception("Не удалось удалить старое фото %s", old_img)
+        await message.answer(f"✅ Фото убрано у товара «{html.escape(product['name'])}».")
+        return
+    await state.set_state(AddPhoto.wait)
+    await state.update_data(pid=parts[0])
+    await message.answer(f"Пришлите новое фото для «{html.escape(product['name'])}» (или эмодзи, или /skip чтобы убрать фото). Отмена: /cancel")
+
+
+@admin.message(AddPhoto.wait, Command("skip"))
+@admin.message(AddPhoto.wait, F.photo | F.text)
+async def photo_finish(message: Message, state: FSMContext, bot: Bot) -> None:
+    pid = (await state.get_data())["pid"]
+    new_img, old_img = "", ""
+    try:
+        catalog, sha = await read_catalog(force=True)
+        product = next((p for p in catalog["products"] if p["id"] == pid), None)
+        if not product:
+            await state.clear()
+            await message.answer("Товар не найден.")
+            return
+        old_img = product.get("image", "")
+        if message.photo:
+            file = await bot.get_file(message.photo[-1].file_id)
+            buffer = await bot.download_file(file.file_path)
+            new_img = f"images/{pid}-{secrets.token_hex(2)}.jpg"
+            await put_file(new_img, buffer.read(), f"Фото: {product['name']}")
+            product["image"] = new_img
+        elif message.text and message.text.startswith("/"):
+            product["image"] = ""
+        elif message.text:
+            product["image"] = ""
+            product["emoji"] = message.text.strip()[:8]
+        await save_catalog(catalog, sha, f"Обновлено фото: {product['name']}")
+    except Exception as e:
+        logging.exception("Не удалось обновить фото")
+        if new_img:
+            try:
+                await delete_file(new_img, "Откат фото после ошибки")
+            except Exception:
+                pass
+        await message.answer(f"Не сохранилось: {html.escape(str(e))}\nПришлите фото ещё раз или /cancel")
+        return
+    if old_img.startswith("images/") and old_img != product.get("image"):
+        try:
+            await delete_file(old_img, f"Удалено старое фото: {product['name']}")
+        except Exception:
+            logging.exception("Не удалось удалить старое фото %s", old_img)
+    await state.clear()
+    await message.answer(f"✅ Обновлено: «{html.escape(product['name'])}». В магазине появится через 1–2 минуты.")
+
+
+@admin.message(AddPhoto.wait)
+async def photo_invalid(message: Message) -> None:
+    await message.answer("Пришлите фото или эмодзи. Убрать фото: /skip, отмена: /cancel")
+
+
+@admin.message(Command("shopname"))
+async def cmd_shopname(message: Message, command: CommandObject) -> None:
+    name = (command.args or "").strip()[:40]
+    if not name:
+        catalog, _ = await read_catalog()
+        await message.answer(f"Текущее название: <b>{html.escape(catalog['shop_name'])}</b>\nИзменить: <code>/shopname Новое название</code>")
+        return
+    catalog, sha = await read_catalog(force=True)
+    catalog["shop_name"] = name
+    try:
+        await save_catalog(catalog, sha, f"Название магазина: {name}")
+    except Exception as e:
+        await message.answer(f"Не сохранилось: {html.escape(str(e))}")
+        return
+    await message.answer(f"✅ Название магазина: <b>{html.escape(name)}</b>.")
+
+
+@admin.message(Command("banner"))
+async def cmd_banner(message: Message, command: CommandObject, bot: Bot) -> None:
+    arg = (command.args or "").strip()
+    if not arg and not message.photo:
+        catalog, _ = await read_catalog()
+        b = catalog.get("banner") or {}
+        cur = f"<b>{html.escape(b.get('title', ''))}</b> — {html.escape(b.get('text', ''))}" if b.get("title") else "автоматический (лучший товар категории)"
+        await message.answer(
+            f"Текущий баннер: {cur}\n\n"
+            "Задать текст: <code>/banner Заголовок | Подзаголовок | Кнопка | Эмодзи</code>\n"
+            "Можно прикрепить фото с подписью <code>/banner Заголовок | Подзаголовок | Кнопка</code>\n"
+            "Вернуть авто-баннер: <code>/banner off</code>"
+        )
+        return
+    catalog, sha = await read_catalog(force=True)
+    old_img = (catalog.get("banner") or {}).get("image", "")
+    if arg.lower() in ("off", "clear", "-"):
+        catalog.pop("banner", None)
+        try:
+            await save_catalog(catalog, sha, "Сброс баннера")
+        except Exception as e:
+            await message.answer(f"Не сохранилось: {html.escape(str(e))}")
+            return
+        if old_img.startswith("images/"):
+            try:
+                await delete_file(old_img, "Удалена картинка баннера")
+            except Exception:
+                pass
+        await message.answer("✅ Включён автоматический баннер.")
+        return
+    parts = [p.strip() for p in arg.split("|")]
+    title = (parts[0] if parts else "")[:60] or catalog["shop_name"]
+    banner = {"title": title, "text": (parts[1] if len(parts) > 1 else "")[:140],
+              "button": (parts[2] if len(parts) > 2 else "")[:24] or "Выбрать →",
+              "icon": (parts[3] if len(parts) > 3 else "")[:8] or "🔥"}
+    new_img = ""
+    try:
+        if message.photo:
+            file = await bot.get_file(message.photo[-1].file_id)
+            buffer = await bot.download_file(file.file_path)
+            new_img = f"images/banner-{secrets.token_hex(2)}.jpg"
+            await put_file(new_img, buffer.read(), "Картинка баннера")
+            banner["image"] = new_img
+        elif old_img:
+            banner["image"] = old_img
+        catalog["banner"] = banner
+        await save_catalog(catalog, sha, f"Баннер: {title}")
+    except Exception as e:
+        if new_img:
+            try:
+                await delete_file(new_img, "Откат картинки баннера")
+            except Exception:
+                pass
+        await message.answer(f"Не сохранилось: {html.escape(str(e))}")
+        return
+    if new_img and old_img.startswith("images/") and old_img != new_img:
+        try:
+            await delete_file(old_img, "Удалена старая картинка баннера")
+        except Exception:
+            pass
+    await message.answer("✅ Баннер обновлён. Появится в магазине через 1–2 минуты.")
+
+
+@admin.message(Command("caticon"))
+async def cmd_caticon(message: Message, command: CommandObject, bot: Bot) -> None:
+    arg = (command.args or "").strip()
+    catalog, sha = await read_catalog(force=True)
+    cats = sorted({p["category"] for p in catalog["products"]})
+    if not arg:
+        await message.answer(
+            "Формат:\n<code>/caticon Категория 🔑</code>\n"
+            "Или отправьте фото с подписью <code>/caticon Категория</code>\n"
+            "Сбросить: <code>/caticon Категория -</code>\n\n"
+            f"Категории: {html.escape(', '.join(cats) or 'пока нет')}"
+        )
+        return
+    if message.photo:
+        cat, val = arg[:30], ""
+    else:
+        parts = arg.rsplit(maxsplit=1)
+        if len(parts) != 2:
+            await message.answer("Укажите категорию и эмодзи/ссылку, например: <code>/caticon Подписки 🔑</code>")
+            return
+        cat, val = parts[0].strip()[:30], parts[1].strip()
+    icons = catalog.setdefault("category_icons", {})
+    old_val = icons.get(cat, "")
+    new_img = ""
+    try:
+        if message.photo:
+            file = await bot.get_file(message.photo[-1].file_id)
+            buffer = await bot.download_file(file.file_path)
+            new_img = f"images/cat-{secrets.token_hex(3)}.jpg"
+            await put_file(new_img, buffer.read(), f"Иконка категории: {cat}")
+            icons[cat] = new_img
+        elif val == "-":
+            icons.pop(cat, None)
+        else:
+            icons[cat] = val[:200]
+        await save_catalog(catalog, sha, f"Иконка категории: {cat}")
+    except Exception as e:
+        if new_img:
+            try:
+                await delete_file(new_img, "Откат иконки категории")
+            except Exception:
+                pass
+        await message.answer(f"Не сохранилось: {html.escape(str(e))}")
+        return
+    if old_val.startswith("images/") and old_val != icons.get(cat, ""):
+        try:
+            await delete_file(old_val, f"Удалена старая иконка: {cat}")
+        except Exception:
+            pass
+    await message.answer(f"✅ Иконка категории «{html.escape(cat)}» обновлена.")
 
 
 EDIT_FIELDS = {"название": ("name", 60), "описание": ("description", 120),
@@ -992,29 +1320,38 @@ async def edit_product(message: Message, command: CommandObject) -> None:
     if len(parts) != 3 or parts[1].lower() not in EDIT_FIELDS:
         await message.answer("Формат: /edit id поле значение\n"
                              "Поля: название, описание, подробно, категория, эмодзи, цена, звёзды\n"
-                             "Например: /edit tshirt название Футболка Premium")
+                             "Убрать «подробно» или «звёзды»: поставьте <code>-</code>\n"
+                             "Сменить фото: <code>/photo id</code>")
         return
     pid, field, value = parts
     key, limit = EDIT_FIELDS[field.lower()]
     value = value.strip()
-    catalog, sha = await read_catalog()
+    catalog, sha = await read_catalog(force=True)
     product = next((p for p in catalog["products"] if p["id"] == pid), None)
     if not product:
         await message.answer("Нет товара с таким id. Список: /products")
         return
-    if key in ("price", "stars"):
+    if key == "stars" and value in ("-", "0"):
+        product.pop("stars", None)
+        shown = "авто (по курсу)"
+    elif key == "details" and value == "-":
+        product.pop("details", None)
+        shown = "убрано"
+    elif key in ("price", "stars"):
         if not value.isdigit():
             await message.answer("Нужно целое число, например 1500")
             return
         product[key] = int(value)
+        shown = str(product[key])
     else:
         product[key] = value[:limit]
+        shown = str(product[key])
     try:
         await save_catalog(catalog, sha, f"Изменён товар: {product['name']} ({field})")
     except Exception as e:
         await message.answer(f"Не сохранилось: {html.escape(str(e))}")
         return
-    await message.answer(f"✅ Сохранено: {html.escape(product['name'])}, {field} → {html.escape(str(product[key]))}")
+    await message.answer(f"✅ Сохранено: {html.escape(product['name'])}, {field} → {html.escape(shown)}")
 
 
 @admin.message(Command("add"))
@@ -1027,7 +1364,7 @@ async def add_start(message: Message, state: FSMContext) -> None:
 async def add_name(message: Message, state: FSMContext) -> None:
     await state.update_data(name=message.text.strip()[:60])
     await state.set_state(Add.price)
-    await message.answer("Цена целым числом, например 1500")
+    await message.answer("Цена в рублях целым числом, например 1500")
 
 
 @admin.message(Add.price, F.text)
@@ -1046,14 +1383,23 @@ async def add_price(message: Message, state: FSMContext) -> None:
 async def add_category(message: Message, state: FSMContext) -> None:
     await state.update_data(category=message.text.strip()[:30])
     await state.set_state(Add.description)
-    await message.answer("Короткое описание, например «Хлопок, унисекс»")
+    await message.answer("Короткое описание для карточки, например «Подписка на 1 месяц»")
 
 
 @admin.message(Add.description, F.text)
 async def add_description(message: Message, state: FSMContext) -> None:
     await state.update_data(description=message.text.strip()[:120])
+    await state.set_state(Add.details)
+    await message.answer("Подробное описание для страницы товара (можно в несколько строк) или /skip:")
+
+
+@admin.message(Add.details, Command("skip"))
+@admin.message(Add.details, F.text)
+async def add_details(message: Message, state: FSMContext) -> None:
+    details = "" if (message.text or "").startswith("/") else message.text.strip()[:600]
+    await state.update_data(details=details)
     await state.set_state(Add.picture)
-    await message.answer("Пришлите фото товара или эмодзи (например 👕). Без картинки: /skip")
+    await message.answer("Пришлите фото товара или эмодзи (например 🔑). Без картинки: /skip")
 
 
 @admin.message(Add.picture, Command("skip"))
@@ -1066,40 +1412,96 @@ async def add_finish(message: Message, state: FSMContext, bot: Bot) -> None:
         if message.photo:
             file = await bot.get_file(message.photo[-1].file_id)
             buffer = await bot.download_file(file.file_path)
-            await put_file(f"images/{pid}.jpg", buffer.read(), f"Фото: {data['name']}")
             image = f"images/{pid}.jpg"
+            await put_file(image, buffer.read(), f"Фото: {data['name']}")
         elif message.text and not message.text.startswith("/"):
             emoji = message.text.strip()[:8]
-        catalog, sha = await read_catalog()
-        catalog["products"].append({
+        catalog, sha = await read_catalog(force=True)
+        item = {
             "id": pid, "name": data["name"], "description": data["description"],
             "price": data["price"], "category": data["category"], "emoji": emoji, "image": image,
-        })
+        }
+        if data.get("details"):
+            item["details"] = data["details"]
+        catalog["products"].append(item)
         await save_catalog(catalog, sha, f"Новый товар: {data['name']}")
     except Exception as e:
         logging.exception("Не удалось добавить товар")
+        if image:
+            try:
+                await delete_file(image, "Откат фото после ошибки добавления товара")
+            except Exception:
+                pass
         await message.answer(f"Не сохранилось: {html.escape(str(e))}\nПришлите фото или эмодзи ещё раз, либо /cancel")
         return
     await state.clear()
-    await message.answer(f"✅ Добавлено: {html.escape(data['name'])}, {data['price']} {catalog['currency']}.\n"
-                         "В магазине появится через 1–2 минуты.")
+    await message.answer(
+        f"✅ Добавлено: <b>{html.escape(data['name'])}</b> (<code>{pid}</code>), {data['price']} {catalog['currency']}.\n"
+        "В магазине появится через 1–2 минуты.\n\n"
+        f"Настроить автовыдачу:\n<code>/delivery {pid} текст</code>\n<code>/keys {pid}</code>\n<code>/file {pid}</code>"
+    )
 
 
-@admin.message(F.reply_to_message, F.text)
+@admin.message(StateFilter(None), F.reply_to_message)
 async def support_reply(message: Message, bot: Bot) -> None:
-    quoted = message.reply_to_message.text or ""
-    found = re.search(r"ID: (\d+)", quoted) if quoted.startswith("💬") else None
+    quoted = message.reply_to_message.text or message.reply_to_message.caption or ""
+    found = re.search(r"(?:ID:|ID)\s*(\d+)", quoted) if quoted.startswith(("💬", "💰")) else None
     if not found:
-        await message.answer("Ответить можно только на сообщения «💬» от покупателей (через Reply).")
+        await message.answer("Ответить можно только на сообщения «💬» или уведомления о заказах «💰» (через Reply).")
         return
+    uid = int(found.group(1))
     try:
-        await bot.send_message(int(found.group(1)), f"💬 <b>Ответ продавца:</b>\n\n{html.escape(message.text)}")
+        if message.text:
+            await bot.send_message(uid, f"💬 <b>Ответ продавца:</b>\n\n{html.escape(message.text)}")
+        elif message.photo:
+            cap = "💬 <b>Ответ продавца</b>" + (f"\n\n{html.escape(message.caption)}" if message.caption else "")
+            await bot.send_photo(uid, message.photo[-1].file_id, caption=cap[:1000])
+        elif message.document:
+            cap = "💬 <b>Ответ продавца</b>" + (f"\n\n{html.escape(message.caption)}" if message.caption else "")
+            await bot.send_document(uid, message.document.file_id, caption=cap[:1000])
+        else:
+            await bot.send_message(uid, "💬 <b>Ответ продавца:</b>")
+            await message.copy_to(uid)
         await message.answer("✅ Отправлено.")
     except Exception as e:
         await message.answer(f"Не удалось отправить: {html.escape(str(e))}")
 
 
 # ---------- покупатель ----------
+
+def parse_deeplink_items(raw: str, catalog: dict) -> list[dict]:
+    known = {p["id"] for p in catalog.get("products", [])}
+    parts = raw.split("_")
+    parsed = []
+    if all("-" in p for p in parts):
+        ok = True
+        for p in parts:
+            pid, q = p.rsplit("-", 1)
+            if pid in known and q.isdigit():
+                parsed.append({"id": pid, "qty": q})
+            else:
+                ok = False
+                break
+        if ok and parsed:
+            return parsed
+    # Запасной разбор для id товаров с символом «_»
+    rest, out = raw, []
+    by_len = sorted(known, key=len, reverse=True)
+    while rest:
+        matched = False
+        for pid in by_len:
+            m = re.match(rf"^{re.escape(pid)}-(\d+)(?:_|$)", rest)
+            if m:
+                out.append({"id": pid, "qty": m.group(1)})
+                rest = rest[m.end():]
+                matched = True
+                break
+        if not matched:
+            raise ValueError("unknown item id")
+    if not out:
+        raise ValueError("empty")
+    return out
+
 
 @user.message(CommandStart(deep_link=True))
 async def start_link(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
@@ -1113,8 +1515,9 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
     if not args.startswith("o_"):
         await start(message, state)
         return
+    catalog, _ = await read_catalog()
     try:
-        items = [{"id": i, "qty": q} for i, q in (p.rsplit("-", 1) for p in args[2:].split("_"))]
+        items = parse_deeplink_items(args[2:], catalog)
     except ValueError:
         await message.answer("Не получилось прочитать корзину. Откройте магазин и попробуйте ещё раз.")
         return
@@ -1146,7 +1549,8 @@ async def my_purchases(message: Message) -> None:
     lines = []
     for o in mine:
         names = ", ".join(f"{html.escape(i['name'])} × {i['qty']}" for i in o.get("items", [])) or "заказ"
-        lines.append(f"№{o['id']} · {names} · {o['total']} {PAY_SIGN} · "
+        amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
+        lines.append(f"№{o['id']} · {names} · {amt} · "
                      f"{time.strftime('%d.%m.%Y', time.localtime(o.get('paid_at', o['created'])))}")
     rows = [[InlineKeyboardButton(text=f"📥 Получить №{o['id']} ещё раз", callback_data=f"again:{o['id']}")]
             for o in mine if o.get("delivered")]
@@ -1171,19 +1575,33 @@ class Support(StatesGroup):
 @user.message(Command("support"))
 async def support_start(message: Message, state: FSMContext) -> None:
     await state.set_state(Support.msg)
-    await message.answer("Напишите ваш вопрос одним сообщением, мы ответим сюда. Отмена: /cancel")
+    await message.answer("Напишите ваш вопрос или приложите скриншот/файл одним сообщением, мы ответим сюда. Отмена: /cancel")
 
 
-@user.message(Support.msg, F.text)
+@user.message(Support.msg)
 async def support_send(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.text and message.text.startswith("/"):
+        await message.answer("Вы сейчас в режиме обращения в поддержку. Напишите вопрос или отмените: /cancel")
+        return
     await state.clear()
     sender = message.from_user
     who = f'<a href="tg://user?id={sender.id}">{html.escape(sender.full_name) or sender.id}</a>'
     if sender.username:
         who += f" (@{sender.username})"
+    head = f"💬 <b>Сообщение от</b> {who}\nID: {sender.id}"
+    hint = "\n\n<i>Ответьте на это сообщение (Reply), и ответ уйдёт покупателю.</i>"
     try:
-        await bot.send_message(ADMIN_ID, f"💬 <b>Сообщение от</b> {who}\nID: {sender.id}\n\n{html.escape(message.text)}\n\n"
-                                         "<i>Ответьте на это сообщение (Reply), и ответ уйдёт покупателю.</i>")
+        if message.text:
+            await bot.send_message(ADMIN_ID, f"{head}\n\n{html.escape(message.text)}{hint}")
+        elif message.photo:
+            cap = f"{head}\n\n{html.escape(message.caption)}" if message.caption else head
+            await bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=(cap[:900] + hint))
+        elif message.document:
+            cap = f"{head}\n\n{html.escape(message.caption)}" if message.caption else head
+            await bot.send_document(ADMIN_ID, message.document.file_id, caption=(cap[:900] + hint))
+        else:
+            await bot.send_message(ADMIN_ID, head + hint)
+            await message.copy_to(ADMIN_ID)
     except Exception:
         logging.exception("Не удалось передать сообщение в поддержку")
         await message.answer("Не получилось отправить. Попробуйте позже.")
@@ -1228,7 +1646,7 @@ async def pre_checkout(query: PreCheckoutQuery) -> None:
         asked: dict[str, int] = {}
         for item in order.get("items", []):
             asked[item["id"]] = asked.get(item["id"], 0) + int(item["qty"])
-            stock = stock_of(item["id"])
+            stock = available_stock(item["id"], exclude_order_id=order["id"])
             if stock is not None and asked[item["id"]] > stock:
                 ok = False
                 err = f"К сожалению, «{item['name']}» закончился. Обновите корзину."
@@ -1300,6 +1718,7 @@ async def main() -> None:
         BotCommand(command="admin", description="Админ-панель"),
         BotCommand(command="products", description="Список товаров"),
         BotCommand(command="orders", description="Заказы и оплаты"),
+        BotCommand(command="order", description="Подробности заказа"),
         BotCommand(command="stats", description="Статистика"),
         BotCommand(command="delivery", description="Что выдаётся после оплаты"),
         BotCommand(command="keys", description="Добавить ключи"),
@@ -1310,7 +1729,11 @@ async def main() -> None:
         BotCommand(command="add", description="Добавить товар"),
         BotCommand(command="price", description="Изменить цену"),
         BotCommand(command="edit", description="Изменить товар"),
+        BotCommand(command="photo", description="Сменить фото товара"),
         BotCommand(command="delete", description="Удалить товар"),
+        BotCommand(command="shopname", description="Название магазина"),
+        BotCommand(command="banner", description="Баннер витрины"),
+        BotCommand(command="caticon", description="Иконка категории"),
     ]
     await bot.set_my_commands(buyer_commands)
     if ADMIN_ID:
