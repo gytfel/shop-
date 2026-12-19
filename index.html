@@ -41,7 +41,8 @@
   .chip { flex: none; min-width: 72px; max-width: 96px; text-align: center; font-size: 12px; color: var(--hint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip i { display: grid; place-items: center; width: 72px; height: 72px; margin: 0 auto 6px; border-radius: 22px; background: var(--card); border: 1px solid var(--line); font-style: normal; font-size: 32px; }
   .chip.on { color: var(--text); }
-  .chip.on i { background: var(--accent); border-color: var(--accent); color: #1a0f08; font-weight: 800; font-size: 18px; }
+  .chip.on i { background: var(--accent); border-color: var(--accent); color: #1a0f08; }
+  .chip.chip-all.on i { font-weight: 800; font-size: 18px; }
   .sec { margin-bottom: 12px; }
 
   /* карточки */
@@ -90,6 +91,7 @@
   .order .meta { color: var(--hint); font-size: 13px; margin-top: 2px; }
   .order code { display: block; margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: var(--bg); font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; user-select: all; }
   .order .primary { margin-top: 10px; padding: 10px 16px; border-radius: 12px; }
+  .order .ghost { margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: var(--card2); color: var(--text); font-size: 13px; font-weight: 600; }
 
   /* страница товара, корзина, оплата */
   .sheet { position: fixed; z-index: 30; inset: 0; overflow-y: auto; padding: 16px 14px calc(100px + env(safe-area-inset-bottom)); background: var(--bg); }
@@ -217,7 +219,7 @@ const card = (p) => el("article", { className: "card", onclick: (e) => { if (!e.
   el("div", { className: "pic" }, p.image ? el("img", { src: p.image, alt: p.name }) : (p.emoji || "🛍")),
   el("div", { className: "name", textContent: p.name }),
   el("div", { className: "desc", textContent: p.description }),
-  el("div", { className: "price" }, money(p.price), p.stars ? el("small", { className: "stars", textContent: `⭐ ${p.stars}` }) : ""),
+  el("div", { className: "price" }, money(p.price)),
   action(p));
 
 function renderHero() {
@@ -244,9 +246,9 @@ function renderHero() {
 }
 
 function renderChips() {
-  const chip = (name, icon, on) => el("button", { className: "chip" + (on ? " on" : ""), onclick: () => { category = name; renderChips(); renderGrid(); } },
+  const chip = (name, icon, on, cls = "") => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderChips(); renderGrid(); } },
     el("i", { textContent: icon }), name === "Все" ? `Все (${catalog.products.length})` : name);
-  $("chips").replaceChildren(chip("Все", "Все", category === "Все"), ...categories().map((c) => chip(c, iconOf(c), category === c)));
+  $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...categories().map((c) => chip(c, iconOf(c), category === c)));
 }
 
 function renderGrid() {
@@ -284,6 +286,11 @@ document.querySelectorAll("#tabs button").forEach((b) => { b.onclick = () => set
 $("q").oninput = (e) => { query = e.target.value.trim().toLowerCase(); renderGrid(); };
 
 /* ---------- страница товара ---------- */
+function syncBack() {
+  if (!tg || !tg.BackButton) return;
+  if (!$("pay").hidden || !$("cart").hidden || !$("product").hidden) tg.BackButton.show();
+  else tg.BackButton.hide();
+}
 function fillProduct() {
   const p = catalog.products.find((x) => x.id === opened);
   if (!p) { closeProduct(); return; }
@@ -291,23 +298,28 @@ function fillProduct() {
   $("pName").textContent = p.name;
   $("pCategory").textContent = p.category;
   $("pDetails").textContent = p.details || p.description;
-  $("pPrice").replaceChildren(money(p.price), p.stars ? el("small", { className: "stars", textContent: `или ⭐ ${p.stars} Stars` }) : "");
+  $("pPrice").replaceChildren(money(p.price));
   $("pAction").replaceChildren(action(p, true));
 }
 function showProduct(id) {
   opened = id; fillProduct();
   $("product").hidden = false; $("product").scrollTop = 0;
-  if (tg && tg.BackButton) tg.BackButton.show();
+  syncBack();
 }
 function closeProduct() {
   opened = null; $("product").hidden = true;
-  if (tg && tg.BackButton) tg.BackButton.hide();
+  syncBack();
 }
 $("closeProduct").onclick = closeProduct;
-if (tg && tg.BackButton) tg.BackButton.onClick(closeProduct);
+if (tg && tg.BackButton) tg.BackButton.onClick(() => {
+  if (!$("pay").hidden) closePay();
+  else if (!$("cart").hidden) showCart(false);
+  else if (!$("product").hidden) closeProduct();
+});
 
 /* ---------- корзина и оплата ---------- */
-function showCart(open) { $("cart").hidden = !open; }
+function showCart(open) { $("cart").hidden = !open; syncBack(); }
+function closePay() { clearInterval(payTimer); $("pay").hidden = true; syncBack(); }
 $("openCart").onclick = () => showCart(true);
 $("back").onclick = () => showCart(false);
 
@@ -342,11 +354,14 @@ function showPay(order) {
     el("button", { className: "primary method", textContent: m.label, onclick: () => payWith(m.key) })));
   $("pay").hidden = false;
   $("cart").hidden = true;
+  syncBack();
   clearInterval(payTimer);
   payTimer = setInterval(checkPaid, 3000);
 }
 
 async function payWith(key) {
+  const btns = [...$("payMethods").querySelectorAll("button")];
+  btns.forEach((b) => { b.disabled = true; });
   $("payStatus").textContent = "Создаём счёт…";
   try {
     const r = await api("/api/pay", { id: payOrder.id, method: key });
@@ -354,14 +369,19 @@ async function payWith(key) {
       $("payStatus").textContent = "Подтвердите оплату в окне Telegram.";
       tg.openInvoice(r.url, (status) => {
         if (status === "paid") { $("payStatus").textContent = "Оплата прошла, оформляем заказ…"; checkPaid(); }
-        else if (status === "failed") $("payStatus").textContent = "Оплата не прошла. Попробуйте ещё раз.";
-        else if (status === "cancelled") $("payStatus").textContent = "Оплата отменена. Выберите способ оплаты.";
+        else {
+          btns.forEach((b) => { b.disabled = false; });
+          if (status === "failed") $("payStatus").textContent = "Оплата не прошла. Попробуйте ещё раз.";
+          else if (status === "cancelled") $("payStatus").textContent = "Оплата отменена. Выберите способ оплаты.";
+        }
       });
       return;
     }
     $("payStatus").textContent = "Оплатите по открывшейся ссылке. Когда оплата пройдёт, здесь появится подтверждение.";
+    btns.forEach((b) => { b.disabled = false; });
     if (r.kind === "telegram") tg.openTelegramLink(r.url); else tg.openLink(r.url);
   } catch (e) {
+    btns.forEach((b) => { b.disabled = false; });
     $("payStatus").textContent = e.message;
   }
 }
@@ -373,7 +393,7 @@ async function checkPaid() {
       clearInterval(payTimer);
       Object.keys(cart).forEach((id) => delete cart[id]);
       render();
-      $("payMethods").replaceChildren(el("button", { className: "primary method", textContent: "Мои покупки →", onclick: () => { $("pay").hidden = true; setTab("cabinet"); } }));
+      $("payMethods").replaceChildren(el("button", { className: "primary method", textContent: "Мои покупки →", onclick: () => { closePay(); setTab("cabinet"); } }));
       $("payTotal").textContent = "";
       $("payTitle").textContent = "✅ Оплата получена";
       $("payStatus").textContent = "Товар придёт сообщением в чат и появится в кабинете.";
@@ -384,7 +404,7 @@ async function checkPaid() {
     }
   } catch (e) { /* связь моргнула, проверим на следующем шаге */ }
 }
-$("closePay").onclick = () => { clearInterval(payTimer); $("pay").hidden = true; };
+$("closePay").onclick = closePay;
 
 function sendViaLink() {
   const payload = "o_" + Object.entries(cart).map(([id, qty]) => `${id}-${qty}`).join("_");
@@ -418,9 +438,27 @@ async function loadCabinet() {
   const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
   $("who").textContent = u ? (u.username ? `@${u.username}` : u.first_name || "") : "";
   if (catalog.api_url) {
+    if (mine === null) $("cabBody").replaceChildren(el("div", { className: "panel" }, el("p", { textContent: "Загрузка заказов…", style: "margin:0" })));
     try { mine = (await api("/api/my", {})).orders; } catch (e) { mine = []; }
   } else mine = null;
   renderCabinet();
+}
+
+function copyBtn(text) {
+  const b = el("button", { className: "ghost", textContent: "Копировать", onclick: async () => {
+    try { await navigator.clipboard.writeText(text); b.textContent = "✅ Скопировано"; } catch (e) { b.textContent = "Выделите текст выше"; }
+    setTimeout(() => { b.textContent = "Копировать"; }, 1800);
+  } });
+  return b;
+}
+
+function resendBtn(o) {
+  const b = el("button", { className: "primary", textContent: `Получить файлы в чат (${o.files})`, onclick: async () => {
+    b.disabled = true; b.textContent = "Отправляем…";
+    try { await api("/api/resend", { id: o.id }); b.textContent = "✅ Отправлено в чат"; }
+    catch (e) { b.textContent = e.message || "Не удалось отправить"; b.disabled = false; }
+  } });
+  return b;
 }
 
 function renderCabinet() {
@@ -440,6 +478,7 @@ function renderCabinet() {
   const names = { paid: "оплачен", pending: "ждёт оплаты", expired: "закрыт", refunded: "возврат" };
   const date = (o) => new Date(o.date * 1000).toLocaleDateString("ru-RU");
   const title = (o) => o.items.map((i) => `${i.name} × ${i.qty}`).join(", ") || `Заказ ${o.id}`;
+  const priceOf = (o) => o.paid_via === "stars" && o.stars ? `⭐ ${o.stars}` : money(o.total);
   $("cabBody").replaceChildren(
     el("div", { className: "subtabs" },
       el("button", { className: subtab === "access" ? "on" : "", textContent: `Мои доступы (${access.length})`, onclick: () => { subtab = "access"; renderCabinet(); } }),
@@ -448,12 +487,14 @@ function renderCabinet() {
       ? (access.length ? access.map((o) => el("div", { className: "order" },
           el("div", { className: "ttl", textContent: title(o) }),
           el("div", { className: "meta", textContent: `№${o.id} · ${date(o)}` }),
-          ...o.access.map((t) => el("code", { textContent: t })),
-          o.files ? el("button", { className: "primary", textContent: `Получить файлы в чат (${o.files})`, onclick: () => api("/api/resend", { id: o.id }).catch(() => {}) }) : ""))
+          ...o.access.flatMap((t) => [el("code", { textContent: t }), copyBtn(t)]),
+          o.files ? resendBtn(o) : ""))
         : [panel("Активных покупок пока нет", "После оплаты здесь сразу появятся ключи и данные для входа.", "Перейти к витрине →", () => setTab("shop"))])
       : (mine.length ? mine.map((o) => el("div", { className: "order" },
           el("div", { className: "ttl", textContent: title(o) }),
-          el("div", { className: "meta", textContent: `№${o.id} · ${date(o)} · ${money(o.total)} · ${names[o.status] || o.status}` })))
+          el("div", { className: "meta", textContent: `№${o.id} · ${date(o)} · ${priceOf(o)} · ${names[o.status] || o.status}` }),
+          o.status === "pending" && o.methods && o.methods.length
+            ? el("button", { className: "primary", textContent: "Оплатить", onclick: () => showPay({ id: o.id, total: o.total, methods: o.methods }) }) : ""))
         : [panel("Заказов пока нет", "Оформите первый заказ на витрине.", "Перейти к витрине →", () => setTab("shop"))])));
 }
 
