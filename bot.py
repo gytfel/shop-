@@ -4,6 +4,7 @@ import copy
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ import os
 import re
 import secrets
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
@@ -23,7 +25,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommandScopeChat, MenuButtonWebApp,
+from aiogram.types import (BufferedInputFile, LabeledPrice, PreCheckoutQuery, BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommandScopeChat, MenuButtonWebApp,
                            Message, ReplyKeyboardRemove, WebAppInfo)
 
 from config import (ADMIN_ID, API_PORT, BOT_TOKEN, CRYPTOPAY_API, CRYPTOPAY_TOKEN, DATA_DIR, GITHUB_BRANCH, GITHUB_REPO,
@@ -33,6 +35,7 @@ CATALOG_FILE = Path(__file__).with_name("products.json")
 dp = Dispatcher()
 common, admin, user = Router(), Router(), Router()
 admin.message.filter(F.from_user.id == ADMIN_ID)  # админские команды видит только ADMIN_ID
+admin.callback_query.filter(F.from_user.id == ADMIN_ID)
 
 
 # ---------- каталог: главный экземпляр лежит в GitHub ----------
@@ -155,9 +158,15 @@ RESERVE_TTL = 15 * 60      # мягкий резерв ключей на вре�
 PLATEGA_URL = "https://app.platega.io"
 ORDERS_FILE = Path(DATA_DIR) / "orders.json"
 SETTINGS_FILE = Path(DATA_DIR) / "settings.json"
+USERS_FILE = Path(DATA_DIR) / "users.json"
+PROMOS_FILE = Path(DATA_DIR) / "promos.json"
 STATE = {"username": ""}   # имя бота, нужно для ссылки возврата после оплаты
 orders: dict[str, dict] = {}
 settings: dict = {}
+users: dict[str, dict] = {}
+promos: dict[str, dict] = {}
+ERROR_ALERTS: dict[str, float] = {}
+ERROR_COOLDOWN = 900
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -182,6 +191,134 @@ def save_settings() -> None:
         logging.exception("Не удалось сохранить настройки в %s", SETTINGS_FILE)
 
 
+def load_users() -> None:
+    try:
+        if USERS_FILE.exists():
+            users.update(json.loads(USERS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        logging.exception("Не удалось прочитать %s", USERS_FILE)
+
+
+def save_users() -> None:
+    try:
+        write_json(USERS_FILE, users)
+    except Exception:
+        logging.exception("Не удалось сохранить пользователей в %s", USERS_FILE)
+
+
+def touch_user(u) -> None:
+    if not u:
+        return
+    uid = str(u["id"] if isinstance(u, dict) else u.id)
+    name = (" ".join(filter(None, [u.get("first_name"), u.get("last_name")]))
+            if isinstance(u, dict) else (getattr(u, "full_name", "") or ""))
+    uname = (u.get("username") if isinstance(u, dict) else getattr(u, "username", "")) or ""
+    rec = users.get(uid)
+    if not rec:
+        users[uid] = {"id": int(uid), "name": name[:80], "username": uname[:40], "joined": time.time(), "unsub": False}
+        save_users()
+    elif rec.get("name") != name[:80] or rec.get("username") != uname[:40]:
+        rec["name"], rec["username"] = name[:80], uname[:40]
+        save_users()
+
+
+def load_promos() -> None:
+    try:
+        if PROMOS_FILE.exists():
+            promos.update(json.loads(PROMOS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        logging.exception("Не удалось прочитать %s", PROMOS_FILE)
+
+
+def save_promos() -> None:
+    try:
+        write_json(PROMOS_FILE, promos)
+    except Exception:
+        logging.exception("Не удалось сохранить промокоды в %s", PROMOS_FILE)
+
+
+def promo_reserved(code: str, now: float | None = None) -> int:
+    now = now or time.time()
+    return sum(1 for o in orders.values()
+               if o["status"] == "pending" and o.get("promo") == code and now - o["created"] < RESERVE_TTL)
+
+
+class PromoError(Exception):
+    pass
+
+
+def apply_promo(raw_code: str, subtotal: int, now: float | None = None) -> tuple[str, int, int, str]:
+    """Проверяет промокод и возвращает (code, discount, final_total, label)."""
+    now = now or time.time()
+    code = raw_code.strip().upper()
+    promo = promos.get(code)
+    if not promo:
+        raise PromoError("Промокод не найден.")
+    if promo.get("expires") and now >= promo["expires"]:
+        raise PromoError("Срок действия промокода истёк.")
+    limit = int(promo.get("limit", 0))
+    if limit and int(promo.get("used", 0)) + promo_reserved(code, now) >= limit:
+        raise PromoError("Лимит использований промокода исчерпан.")
+    min_total = int(promo.get("min_total", 0))
+    if subtotal < min_total:
+        raise PromoError(f"Промокод действует от {min_total} {PAY_SIGN}.")
+    kind, val = promo["kind"], int(promo["value"])
+    raw_disc = (subtotal * val) // 100 if kind == "pct" else val
+    final_total = max(1, subtotal - raw_disc) if subtotal > 0 else 0
+    discount = max(0, subtotal - final_total)
+    label = f"-{val}%" if kind == "pct" else f"-{val} {PAY_SIGN}"
+    return code, discount, final_total, label
+
+
+async def alert_admin(key: str, text: str) -> None:
+    bot = STATE.get("bot")
+    if not ADMIN_ID or not bot:
+        return
+    now = time.time()
+    if now - ERROR_ALERTS.get(key, 0) < ERROR_COOLDOWN:
+        return
+    ERROR_ALERTS[key] = now
+    try:
+        await bot.send_message(ADMIN_ID, f"⚠️ <b>Сбой:</b> {html.escape(text[:700])}")
+    except Exception:
+        logging.exception("Не удалось отправить алерт админу")
+
+
+def build_backup_bytes() -> tuple[bytes, int]:
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in (ORDERS_FILE, DELIVERY_FILE, SETTINGS_FILE, USERS_FILE, PROMOS_FILE, CATALOG_FILE):
+            if path.exists():
+                zf.write(path, arcname=path.name)
+                count += 1
+    return buf.getvalue(), count
+
+
+async def send_backup(bot: Bot, chat_id: int, caption: str) -> bool:
+    raw, count = build_backup_bytes()
+    if not count:
+        return False
+    name = f"shopbot-backup-{time.strftime('%Y%m%d-%H%M')}.zip"
+    await bot.send_document(chat_id, BufferedInputFile(raw, filename=name), caption=caption)
+    return True
+
+
+async def backup_watcher(bot: Bot) -> None:
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            if not ADMIN_ID or time.time() - float(settings.get("last_backup", 0)) < 86400:
+                continue
+            if not (orders or delivery or users or promos):
+                continue
+            if await send_backup(bot, ADMIN_ID, "🗄 Ежедневная резервная копия базы и ключей"):
+                settings["last_backup"] = time.time()
+                save_settings()
+        except Exception:
+            logging.exception("Ошибка ежедневного бэкапа")
+
+
 def stars_enabled() -> bool:
     return bool(settings.get("stars_on", STARS_ON))
 
@@ -203,15 +340,32 @@ METHODS = parse_methods(PLATEGA_METHODS) if PLATEGA_ON else []
 METHOD_LABELS = {"crypto": "CryptoBot", "stars": "Telegram Stars", **{f"pl{code}": label for code, label in METHODS}}
 
 
-def stars_total(items: list) -> int:
-    """Цена заказа в Stars: явное поле stars (если задано) или автоматический пересчёт из рублей."""
+def stars_total(items: list, final_total: int | None = None, subtotal: int | None = None) -> int:
+    """Цена заказа в Stars: явное поле stars (если задано) или автоматический пересчёт из рублей (с учётом скидки)."""
     if not stars_enabled() or not items:
         return 0
     fixed = sum(i["stars"] for i in items if i.get("stars", 0) > 0)
     unpriced_rub = sum(i["cost"] for i in items if not i.get("stars", 0))
     if unpriced_rub > 0:
         fixed += max(1, math.ceil(unpriced_rub / current_stars_rate()))
+    if final_total is not None and subtotal and 0 < final_total < subtotal:
+        return max(1, math.ceil(fixed * final_total / subtotal))
     return fixed
+
+
+def apply_order_promo(text: str, subtotal: int, items: list, raw_promo: str, currency: str) -> tuple[str, int, int, int, str]:
+    """Применяет промокод к заказу и пересчитывает итог, Stars и текст."""
+    raw_promo = (raw_promo or "").strip()
+    if not raw_promo:
+        return text, subtotal, 0, stars_total(items), ""
+    code, discount, final_total, label = apply_promo(raw_code=raw_promo, subtotal=subtotal)
+    stars = stars_total(items, final_total=final_total, subtotal=subtotal)
+    if discount > 0:
+        body = text.rsplit("\n\n<b>Итого:", 1)[0]
+        text = (f"{body}\n\nПодытог: {subtotal} {currency}\n"
+                f"🎟 Промокод <code>{html.escape(code)}</code> ({label}): −{discount} {currency}\n"
+                f"<b>Итого: {final_total} {currency}</b>")
+    return text, final_total, discount, stars, code
 
 
 def methods_for(order: dict) -> list[tuple[str, str]]:
@@ -313,8 +467,9 @@ async def order_paid_via(order: dict) -> str | None:
                 paid = await platega_paid(p["id"])
             else:
                 continue
-        except Exception:
+        except Exception as e:
             logging.exception("Не удалось проверить оплату заказа %s", order["id"])
+            await alert_admin(f"poll:{p['m']}", f"Ошибка проверки оплаты {p['m']} (заказ {order['id']}): {e}")
             continue
         if paid:
             return p["m"]
@@ -405,6 +560,10 @@ async def send_parts(bot: Bot, chat_id: int, parts: list[dict]) -> None:
 
 async def mark_paid(bot: Bot, order: dict, method: str) -> None:
     order["status"], order["paid_via"], order["paid_at"] = "paid", method, time.time()
+    pcode = order.get("promo")
+    if pcode and pcode in promos:
+        promos[pcode]["used"] = int(promos[pcode].get("used", 0)) + 1
+        save_promos()
     parts, manual = take_delivery(order)
     order["delivered"] = parts
     save_orders()
@@ -616,7 +775,10 @@ async def cors(request: web.Request, handler):
 async def api_user(request: web.Request) -> tuple[dict | None, dict]:
     try:
         body = await request.json()
-        return verify_init_data(str(body.get("initData", ""))), body
+        u = verify_init_data(str(body.get("initData", "")))
+        if u:
+            touch_user(u)
+        return u, body
     except Exception:
         return None, {}
 
@@ -631,18 +793,41 @@ async def api_health(request: web.Request) -> web.Response:
                               "stars": stars_enabled(), "platega": PLATEGA_ON, "crypto": CRYPTO_ON})
 
 
+async def api_promo(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    catalog, _ = await read_catalog()
+    try:
+        _, subtotal, items = build_order(body, catalog)
+    except OutOfStock as e:
+        return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return json_error("Не удалось прочитать корзину.")
+    try:
+        code, discount, final_total, label = apply_promo(str(body.get("code", "")), subtotal)
+    except PromoError as e:
+        return json_error(str(e), 400)
+    return web.json_response({"code": code, "discount": discount, "total": final_total, "label": label,
+                              "stars": stars_total(items, final_total=final_total, subtotal=subtotal)})
+
+
 async def api_order(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
     catalog, _ = await read_catalog()
     try:
-        text, total, items = build_order(body, catalog)
+        text, subtotal, items = build_order(body, catalog)
+        text, total, discount, stars, promo_code = apply_order_promo(
+            text, subtotal, items, str(body.get("promo", "")), catalog["currency"]
+        )
     except OutOfStock as e:
         return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
+    except PromoError as e:
+        return json_error(str(e), 400)
     except (ValueError, KeyError, TypeError, OverflowError):
         return json_error("Не удалось прочитать корзину. Обновите магазин и попробуйте ещё раз.")
-    stars = stars_total(items)
     if not methods_for({"stars": stars}):
         return json_error("Оплата ещё не настроена.", 503)
     name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
@@ -653,9 +838,10 @@ async def api_order(request: web.Request) -> web.Response:
     while order_id in orders:
         order_id = secrets.token_hex(3)
     orders[order_id] = {"id": order_id, "user_id": user["id"], "who": who, "text": text, "total": total, "items": items, "stars": stars,
+                        "promo": promo_code, "discount": discount,
                         "status": "pending", "created": time.time(), "pay": []}
     save_orders()
-    return web.json_response({"id": order_id, "total": total, "stars": stars,
+    return web.json_response({"id": order_id, "total": total, "stars": stars, "discount": discount, "promo": promo_code,
                               "methods": [{"key": k, "label": label} for k, label in methods_for(orders[order_id])]})
 
 
@@ -672,8 +858,9 @@ async def api_pay(request: web.Request) -> web.Response:
         if method == "stars":
             return web.json_response({"url": await stars_link(STATE["bot"], order), "kind": "invoice"})
         url = await create_payment(order, method, buyer)
-    except Exception:
+    except Exception as e:
         logging.exception("Не удалось создать счёт для заказа %s (%s)", order["id"], method)
+        await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order['id']}: {e}")
         return json_error("Не удалось создать счёт. Попробуйте другой способ или позже.", 502)
     return web.json_response({"url": url, "kind": "telegram" if method == "crypto" else "web"})
 
@@ -758,7 +945,8 @@ async def api_cancel(request: web.Request) -> web.Response:
 
 async def start_api() -> None:
     app = web.Application(middlewares=[cors], client_max_size=64 * 1024)
-    app.add_routes([web.get("/api/health", api_health), web.post("/api/order", api_order),
+    app.add_routes([web.get("/api/health", api_health), web.post("/api/promo", api_promo),
+                    web.post("/api/order", api_order),
                     web.post("/api/pay", api_pay), web.post("/api/status", api_status),
                     web.post("/api/cancel", api_cancel),
                     web.get("/api/stock", api_stock),
@@ -769,7 +957,8 @@ async def start_api() -> None:
     try:
         await web.TCPSite(runner, "127.0.0.1", API_PORT).start()
         logging.info("API мини-аппа слушает 127.0.0.1:%s", API_PORT)
-    except OSError:
+    except OSError as e:
+        STATE["api_error"] = f"Не удалось запустить API на порту {API_PORT}: {e}"
         logging.exception("Не удалось запустить API на порту %s (занят?). Оплата в мини-аппе работать не будет", API_PORT)
 
 
@@ -806,6 +995,10 @@ class AddPhoto(StatesGroup):
     wait = State()
 
 
+class Broadcast(StatesGroup):
+    wait = State()
+
+
 @admin.message(Command("admin"))
 async def admin_help(message: Message) -> None:
     await message.answer(
@@ -818,6 +1011,9 @@ async def admin_help(message: Message) -> None:
         "/keys <code>id</code> — добавить ключи (каждый с новой строки)\n"
         "/file <code>id</code> — прикрепить файл к товару\n"
         "/refund <code>номер</code> — отметить возврат\n"
+        "/promo — промокоды и скидки\n"
+        "/broadcast — рассылка пользователям бота\n"
+        "/backup — скачать резервную копию базы и ключей\n"
         "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
         "/webhooks — адреса для мгновенного подтверждения оплаты\n"
         "/add — добавить товар\n"
@@ -937,7 +1133,163 @@ async def cmd_webhooks(message: Message) -> None:
 
 @admin.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
-    await message.answer(stats_text())
+    await message.answer(stats_text() + f"\n👥 Пользователей в базе: {len(users)} (подписаны: {sum(1 for u in users.values() if not u.get('unsub'))})")
+
+
+@admin.message(Command("backup"))
+async def cmd_backup(message: Message, bot: Bot) -> None:
+    try:
+        ok = await send_backup(bot, message.from_user.id, "🗄 Резервная копия базы, ключей и настроек")
+    except Exception as e:
+        await message.answer(f"Не удалось собрать бэкап: {html.escape(str(e))}")
+        return
+    if not ok:
+        await message.answer("Файлов базы пока нет.")
+
+
+@admin.message(Command("promo"))
+async def cmd_promo(message: Message, command: CommandObject) -> None:
+    parts = (command.args or "").split()
+    if not parts:
+        lines = []
+        now = time.time()
+        for code, p in sorted(promos.items()):
+            lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
+            lim = f"{p.get('used', 0)}/{p['limit']}" if p.get("limit") else f"{p.get('used', 0)}/∞"
+            exp = f" · до {time.strftime('%d.%m', time.localtime(p['expires']))}" if p.get("expires") else ""
+            dead = " (истёк)" if p.get("expires") and now >= p["expires"] else ""
+            lines.append(f"<code>{html.escape(code)}</code> · {lbl} · исп: {lim}{exp}{dead}")
+        await message.answer(
+            ("🎟 <b>Промокоды</b>\n\n" + "\n".join(lines) if lines else "Промокодов пока нет.") +
+            "\n\nСоздать: <code>/promo SALE10 10% [лимит [дней]]</code>\n"
+            "Скидка в ₽: <code>/promo GIFT 300 [лимит [дней]]</code>\n"
+            "Удалить: <code>/promo del SALE10</code>"
+        )
+        return
+    if parts[0].lower() in ("del", "delete", "-") and len(parts) >= 2:
+        code = parts[1].upper()
+        if promos.pop(code, None) is None:
+            await message.answer("Промокод не найден.")
+            return
+        save_promos()
+        await message.answer(f"🗑 Промокод <code>{html.escape(code)}</code> удалён.")
+        return
+    if len(parts) < 2:
+        await message.answer("Формат: <code>/promo КОД 10% [лимит [дней]]</code> или <code>/promo del КОД</code>")
+        return
+    code = re.sub(r"[^A-Z0-9_-]", "", parts[0].upper())[:24]
+    raw_val = parts[1].strip()
+    is_pct = raw_val.endswith("%")
+    num_str = raw_val[:-1] if is_pct else raw_val
+    if not code or not num_str.isdigit():
+        await message.answer("Укажите код латиницей/цифрами и скидку, например: <code>/promo SALE10 10% 50 7</code>")
+        return
+    val = int(num_str)
+    if (is_pct and not 1 <= val <= 99) or (not is_pct and val < 1):
+        await message.answer("Процент должен быть от 1% до 99%, сумма в ₽ — от 1.")
+        return
+    limit = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+    days = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+    expires = time.time() + days * 86400 if days > 0 else 0
+    promos[code] = {"code": code, "kind": "pct" if is_pct else "fix", "value": val,
+                    "limit": limit, "used": 0, "expires": expires, "min_total": 0}
+    save_promos()
+    lbl = f"-{val}%" if is_pct else f"-{val} {PAY_SIGN}"
+    await message.answer(
+        f"✅ Промокод <code>{code}</code> создан: {lbl}" +
+        (f", лимит {limit}" if limit else ", без лимита") +
+        (f", на {days} дн." if days else "") + "."
+    )
+
+
+@admin.message(Command("broadcast"))
+async def broadcast_start(message: Message, state: FSMContext) -> None:
+    active = sum(1 for u in users.values() if not u.get("unsub"))
+    if not active:
+        await message.answer("Активных получателей пока нет (база пополняется, когда пользователи открывают бота или Mini App).")
+        return
+    await state.set_state(Broadcast.wait)
+    await message.answer(f"Пришлите сообщение для рассылки (текст, фото или файл). Отмена: /cancel\n\nАктивных получателей: <b>{active}</b>")
+
+
+@admin.message(Broadcast.wait)
+async def broadcast_preview(message: Message, state: FSMContext) -> None:
+    payload = None
+    if message.text:
+        payload = {"kind": "text", "text": message.text}
+    elif message.photo:
+        payload = {"kind": "photo", "file_id": message.photo[-1].file_id, "caption": message.caption or ""}
+    elif message.document:
+        payload = {"kind": "doc", "file_id": message.document.file_id, "caption": message.caption or ""}
+    if not payload:
+        await message.answer("Поддерживаются текст, фото или файл документом. Отмена: /cancel")
+        return
+    await state.update_data(bc=payload)
+    active = sum(1 for u in users.values() if not u.get("unsub"))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=f"✅ Отправить ({active})", callback_data="bc:send"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="bc:cancel"),
+    ]])
+    await message.answer("Подтвердите запуск рассылки (к ней автоматически добавится кнопка отписки):", reply_markup=kb)
+
+
+async def run_broadcast(bot: Bot, payload: dict) -> None:
+    targets = [u["id"] for u in list(users.values()) if not u.get("unsub")]
+    unsub_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔕 Отписаться от рассылки", callback_data="unsub:1")]])
+    ok, fail = 0, 0
+    for uid in targets:
+        try:
+            if payload["kind"] == "text":
+                await bot.send_message(uid, html.escape(payload["text"]), reply_markup=unsub_kb)
+            elif payload["kind"] == "photo":
+                cap = html.escape(payload["caption"])[:1000] or None
+                await bot.send_photo(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
+            else:
+                cap = html.escape(payload["caption"])[:1000] or None
+                await bot.send_document(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
+            ok += 1
+        except Exception as e:
+            retry = getattr(e, "retry_after", None)
+            if retry:
+                await asyncio.sleep(float(retry) + 0.5)
+                try:
+                    if payload["kind"] == "text":
+                        await bot.send_message(uid, html.escape(payload["text"]), reply_markup=unsub_kb)
+                    elif payload["kind"] == "photo":
+                        cap = html.escape(payload["caption"])[:1000] or None
+                        await bot.send_photo(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
+                    else:
+                        cap = html.escape(payload["caption"])[:1000] or None
+                        await bot.send_document(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
+                    ok += 1
+                    continue
+                except Exception:
+                    pass
+            fail += 1
+            if "forbidden" in str(e).lower() or "blocked" in str(e).lower():
+                if str(uid) in users:
+                    users[str(uid)]["unsub"] = True
+                    save_users()
+        await asyncio.sleep(0.05)
+    try:
+        await bot.send_message(ADMIN_ID, f"📢 Рассылка завершена: доставлено <b>{ok}</b>, не доставлено/заблокировали <b>{fail}</b>.")
+    except Exception:
+        logging.exception("Не удалось отправить отчёт о рассылке")
+
+
+@admin.callback_query(F.data.startswith("bc:"))
+async def broadcast_confirm(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    action = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    await state.clear()
+    await call.answer()
+    if action != "send" or not data.get("bc"):
+        await call.message.edit_text("Рассылка отменена.")
+        return
+    await call.message.edit_text("📢 Рассылка запущена в фоне, отчёт придёт по завершении.")
+    task = asyncio.create_task(run_broadcast(bot, data["bc"]))
+    BACKGROUND.add(task)
+    task.add_done_callback(BACKGROUND.discard)
 
 
 @admin.message(Command("delivery"))
@@ -1505,6 +1857,7 @@ def parse_deeplink_items(raw: str, catalog: dict) -> list[dict]:
 
 @user.message(CommandStart(deep_link=True))
 async def start_link(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
+    touch_user(message.from_user)
     args = command.args or ""
     if args == "support":
         await support_start(message, state)
@@ -1527,6 +1880,7 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
 @user.message(CommandStart())
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
+    touch_user(message.from_user)
     catalog, _ = await read_catalog()
     await message.answer(
         f"Добро пожаловать в «{html.escape(catalog['shop_name'])}»!\nНажмите кнопку Open рядом со строкой ввода, чтобы открыть каталог.",
@@ -1536,11 +1890,13 @@ async def start(message: Message, state: FSMContext) -> None:
 
 @user.message(Command("shop"))
 async def shop(message: Message) -> None:
+    touch_user(message.from_user)
     await message.answer("Каталог открывается кнопкой Open рядом со строкой ввода.", reply_markup=shop_keyboard())
 
 
 @user.message(Command("my"))
 async def my_purchases(message: Message) -> None:
+    touch_user(message.from_user)
     mine = sorted((o for o in orders.values() if o["user_id"] == message.from_user.id and o["status"] == "paid"),
                   key=lambda o: o.get("paid_at", 0), reverse=True)[:10]
     if not mine:
@@ -1574,6 +1930,7 @@ class Support(StatesGroup):
 
 @user.message(Command("support"))
 async def support_start(message: Message, state: FSMContext) -> None:
+    touch_user(message.from_user)
     await state.set_state(Support.msg)
     await message.answer("Напишите ваш вопрос или приложите скриншот/файл одним сообщением, мы ответим сюда. Отмена: /cancel")
 
@@ -1609,6 +1966,25 @@ async def support_send(message: Message, state: FSMContext, bot: Bot) -> None:
     await message.answer("✅ Отправлено. Ответ придёт сюда.")
 
 
+@user.callback_query(F.data.startswith("unsub:"))
+async def unsub_button(call: CallbackQuery) -> None:
+    touch_user(call.from_user)
+    unsub = call.data.endswith(":1")
+    rec = users.get(str(call.from_user.id))
+    if rec:
+        rec["unsub"] = unsub
+        save_users()
+    await call.answer("Вы отписались от рассылки." if unsub else "Вы снова подписаны на рассылку.", show_alert=True)
+    try:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔔 Подписаться снова" if unsub else "🔕 Отписаться от рассылки",
+                                 callback_data="unsub:0" if unsub else "unsub:1")
+        ]])
+        await call.message.edit_reply_markup(reply_markup=kb)
+    except Exception:
+        pass
+
+
 @user.callback_query(F.data.startswith("pay:"))
 async def pay_button(call: CallbackQuery, bot: Bot) -> None:
     _, order_id, method = call.data.split(":", 2)
@@ -1625,8 +2001,9 @@ async def pay_button(call: CallbackQuery, bot: Bot) -> None:
         return
     try:
         url = await create_payment(order, method, call.from_user)
-    except Exception:
+    except Exception as e:
         logging.exception("Не удалось создать счёт для заказа %s (%s)", order_id, method)
+        await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order_id}: {e}")
         await call.answer("Не удалось создать счёт. Попробуйте другой способ или позже.", show_alert=True)
         return
     await call.answer()
@@ -1689,6 +2066,7 @@ async def new_order(message: Message, bot: Bot) -> None:
 
 @user.message()
 async def fallback(message: Message) -> None:
+    touch_user(message.from_user)
     await message.answer("Каталог открывается кнопкой Open рядом со строкой ввода.", reply_markup=shop_keyboard())
 
 
@@ -1724,6 +2102,9 @@ async def main() -> None:
         BotCommand(command="keys", description="Добавить ключи"),
         BotCommand(command="file", description="Прикрепить файл к товару"),
         BotCommand(command="refund", description="Отметить возврат"),
+        BotCommand(command="promo", description="Промокоды и скидки"),
+        BotCommand(command="broadcast", description="Рассылка пользователям"),
+        BotCommand(command="backup", description="Резервная копия базы"),
         BotCommand(command="starsrate", description="Курс Stars и вкл/выкл"),
         BotCommand(command="webhooks", description="Адреса для вебхуков оплаты"),
         BotCommand(command="add", description="Добавить товар"),
@@ -1745,8 +2126,13 @@ async def main() -> None:
 
     load_orders()
     load_delivery()
+    load_users()
+    load_promos()
     await start_api()
+    if STATE.get("api_error"):
+        await alert_admin("api_port", STATE["api_error"])
     watcher = asyncio.create_task(payment_watcher(bot))  # noqa: F841 (держим ссылку на задачу)
+    backup_task = asyncio.create_task(backup_watcher(bot))  # noqa: F841
     dp.include_routers(common, admin, user)  # порядок важен: fallback в user обрабатывается последним
     await dp.start_polling(bot)
 
