@@ -360,7 +360,9 @@ function fillProduct() {
   if (!p) { closeProduct(); return; }
   $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name), favBtn(p.id));
   $("pName").textContent = p.name;
-  $("pCategory").textContent = p.category;
+  const hasStock = catalog.stock && p.id in catalog.stock;
+  const st = stockOf(p.id);
+  $("pCategory").textContent = hasStock ? `${p.category} · ${st > 0 ? `в наличии ${st} шт.` : "нет в наличии"}` : p.category;
   $("pDetails").textContent = p.details || p.description;
   $("pPrice").replaceChildren(money(p.price));
   if (cart[p.id]) {
@@ -576,10 +578,10 @@ async function loadCabinet() {
   renderCabinet();
 }
 
-function copyBtn(text) {
-  const b = el("button", { className: "ghost", textContent: "Копировать", onclick: async () => {
+function copyBtn(text, label = "Копировать") {
+  const b = el("button", { className: "ghost", textContent: label, onclick: async () => {
     try { await navigator.clipboard.writeText(text); b.textContent = "✅ Скопировано"; } catch (e) { b.textContent = "Выделите текст выше"; }
-    setTimeout(() => { b.textContent = "Копировать"; }, 1800);
+    setTimeout(() => { b.textContent = label; }, 1800);
   } });
   return b;
 }
@@ -619,7 +621,10 @@ function renderCabinet() {
       ? (access.length ? access.map((o) => el("div", { className: "order" },
           el("div", { className: "ttl", textContent: title(o) }),
           el("div", { className: "meta", textContent: `№${o.id} · ${date(o)}` }),
-          ...o.access.flatMap((t) => [el("code", { textContent: t }), copyBtn(t)]),
+          ...o.access.flatMap((t) => [el("code", { textContent: t }), copyBtn(t, "Копировать всё")]),
+          ...(o.creds && o.creds.length > 1 && o.creds.length <= 12
+            ? [el("div", { className: "order-actions" }, ...o.creds.map((c) => copyBtn(c.value, `📋 ${c.label}`)))]
+            : []),
           o.files ? resendBtn(o) : ""))
         : [panel("Активных покупок пока нет", "После оплаты здесь сразу появятся ключи и данные для входа.", "Перейти к витрине →", () => setTab("shop"))])
       : (mine.length ? mine.map((o) => el("div", { className: "order" },
