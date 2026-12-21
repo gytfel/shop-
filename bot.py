@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import csv
 import hashlib
 import hmac
 import html
@@ -12,6 +13,7 @@ import os
 import re
 import secrets
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -509,7 +511,10 @@ def reserved_of(pid: str, exclude_order_id: str | None = None, now: float | None
     now = now or time.time()
     qty = 0
     for o in orders.values():
-        if o["status"] != "pending" or o["id"] == exclude_order_id or now - o["created"] >= RESERVE_TTL:
+        if o["status"] != "pending" or o["id"] == exclude_order_id:
+            continue
+        deadline = min(o["created"] + ORDER_TTL, o.get("reserved_until", o["created"] + RESERVE_TTL))
+        if now >= deadline:
             continue
         for item in o.get("items", []):
             if item["id"] == pid:
@@ -525,24 +530,576 @@ def available_stock(pid: str, exclude_order_id: str | None = None) -> int | None
     return max(0, total_keys - reserved_of(pid, exclude_order_id=exclude_order_id))
 
 
+def ensure_order_reserve(order: dict) -> str | None:
+    """Проверяет остаток перед выставлением счёта и продлевает мягкий резерв на 15 мин."""
+    asked: dict[str, int] = {}
+    names: dict[str, str] = {}
+    for item in order.get("items", []):
+        pid = item["id"]
+        asked[pid] = asked.get(pid, 0) + int(item["qty"])
+        names[pid] = item["name"]
+    for pid, need in asked.items():
+        stock = available_stock(pid, exclude_order_id=order["id"])
+        if stock is not None and need > stock:
+            return names[pid]
+    order["reserved_until"] = min(order["created"] + ORDER_TTL, time.time() + RESERVE_TTL)
+    save_orders()
+    return None
+
+
+MAX_IMPORT_BYTES = 5 * 1024 * 1024
+MAX_XLSX_UNZIP = 20 * 1024 * 1024
+PENDING_IMPORTS: dict[str, dict] = {}
+ACCOUNT_DELIMS = ("\t", ";", "|", ":")
+
+
+def account_fields(entry) -> list[tuple[str, str]]:
+    """Возвращает пары (метка, значение) для аккаунта или ключа."""
+    if not isinstance(entry, dict):
+        val = str(entry).strip()
+        return [("Ключ", val)] if val else []
+    fields = []
+    if entry.get("login"):
+        fields.append(("Логин", str(entry["login"])))
+    if entry.get("password"):
+        fields.append(("Пароль", str(entry["password"])))
+    for k, v in entry.get("extra") or []:
+        if str(v).strip():
+            fields.append((str(k), str(v)))
+    if not fields and entry.get("raw"):
+        fields.append(("Данные", str(entry["raw"])))
+    return fields
+
+
+def account_signature(entry) -> str:
+    """Канонический ключ для защиты от дублей и повторной выдачи одного аккаунта."""
+    if isinstance(entry, dict):
+        login = str(entry.get("login") or "").strip().lower()
+        pw = str(entry.get("password") or "").strip()
+        extra = "|".join(f"{str(k).strip().lower()}={str(v).strip()}" for k, v in (entry.get("extra") or []) if str(v).strip())
+        if login or pw:
+            return f"acc|{login}|{pw}" + (f"|{extra}" if not pw else "")
+        return "raw|" + str(entry.get("raw") or "").strip()
+    return "key|" + str(entry).strip()
+
+
+def account_hash(entry) -> str:
+    return hashlib.sha256(account_signature(entry).encode("utf-8")).hexdigest()[:24]
+
+
+def record_issued(cfg: dict, entries: list) -> None:
+    issued = cfg.setdefault("issued", [])
+    seen = set(issued)
+    for entry in entries:
+        h = account_hash(entry)
+        if h not in seen:
+            issued.append(h)
+            seen.add(h)
+
+
+def parse_account_line(line: str):
+    """Разбирает строку вида login:password[:email[:extra]] в структурированный аккаунт или обычный ключ."""
+    s = line.strip()
+    if not s:
+        return None
+    for sep in ACCOUNT_DELIMS:
+        if sep not in s:
+            continue
+        if sep == ":" and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
+            continue
+        parts = [p.strip() for p in s.split(sep)]
+        if sep == ":" and " " in parts[0] and "@" not in parts[0]:
+            continue
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            extra = [(f"Доп. {i}", v) for i, v in enumerate(parts[2:], 1) if v]
+            return {"login": parts[0], "password": parts[1], **({"extra": extra} if extra else {})}
+    return s
+
+
+def add_accounts_to_product(pid: str, entries: list) -> tuple[int, int]:
+    """Добавляет новые аккаунты/ключи в склад товара, отсеивая дубли и уже выданные."""
+    cfg = delivery.setdefault(pid, {})
+    pool = cfg.setdefault("keys", [])
+    existing = {account_hash(x) for x in pool} | set(cfg.get("issued", []))
+    added, dupes = 0, 0
+    for entry in entries:
+        if not account_fields(entry):
+            continue
+        h = account_hash(entry)
+        if h in existing:
+            dupes += 1
+            continue
+        pool.append(entry)
+        existing.add(h)
+        added += 1
+    if added:
+        save_delivery()
+    return added, dupes
+
+
+def _norm_col(s: str) -> str:
+    return re.sub(r"[\s_.\-/]+", " ", (s or "").strip().lower())
+
+
+def _match_header_role(col: str) -> str | None:
+    c = _norm_col(col)
+    if c in ("товар", "продукт", "название товара", "id товара", "код товара", "product", "product id", "pid", "item", "sku", "id"):
+        return "product"
+    if c in ("логин", "аккаунт", "пользователь", "username", "user", "login", "account", "ник", "nick", "логин/почта", "почта/логин", "login/email", "email/login"):
+        return "login"
+    if c in ("пароль", "пасс", "pass", "password", "pwd", "psw"):
+        return "password"
+    return None
+
+
+def _is_email_col(col: str) -> bool:
+    return _norm_col(col) in ("почта", "email", "e-mail", "mail", "почта/email")
+
+
+def _col_index_from_ref(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _xlsx_collect_text(el: ET.Element) -> str:
+    chunks = []
+    for node in el.iter():
+        tag = node.tag.rsplit("}", 1)[-1]
+        if tag == "rPh":
+            continue
+        if tag == "t" and node.text:
+            chunks.append(node.text)
+    return "".join(chunks)
+
+
+def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
+    """Читает все листы из .xlsx без сторонних библиотек."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as e:
+        raise ValueError("Файл повреждён или это не настоящий .xlsx.") from e
+    with zf:
+        total_unzip = sum(info.file_size for info in zf.infolist())
+        if total_unzip > MAX_XLSX_UNZIP:
+            raise ValueError("Таблица слишком большая после распаковки.")
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root:
+                if si.tag.rsplit("}", 1)[-1] == "si":
+                    text_parts = []
+                    for child in si:
+                        ctag = child.tag.rsplit("}", 1)[-1]
+                        if ctag == "t":
+                            text_parts.append(child.text or "")
+                        elif ctag == "r":
+                            for sub in child:
+                                if sub.tag.rsplit("}", 1)[-1] == "t" and sub.text:
+                                    text_parts.append(sub.text)
+                    shared.append("".join(text_parts))
+
+        sheet_targets: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rel_map = {}
+            for rel in rels_root:
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if tgt and not tgt.startswith("xl/"):
+                    tgt = "xl/" + tgt
+                if rid and tgt:
+                    rel_map[rid] = tgt
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for node in wb_root.iter():
+                if node.tag.rsplit("}", 1)[-1] == "sheet":
+                    sname = node.attrib.get("name", "Лист")
+                    rid = next((v for k, v in node.attrib.items() if k.endswith("}id") or k == "id"), "")
+                    tgt = rel_map.get(rid)
+                    if tgt and tgt in names:
+                        sheet_targets.append((sname, tgt))
+        if not sheet_targets:
+            ws = sorted(n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n))
+            sheet_targets = [(f"Лист {i}", path) for i, path in enumerate(ws, 1)]
+        if not sheet_targets:
+            raise ValueError("В файле .xlsx не найдено ни одного листа.")
+
+        result: list[tuple[str, list[list[str]]]] = []
+        for sname, path in sheet_targets:
+            root = ET.fromstring(zf.read(path))
+            rows: list[list[str]] = []
+            for row_el in root.iter():
+                if row_el.tag.rsplit("}", 1)[-1] != "row":
+                    continue
+                row_vals: dict[int, str] = {}
+                next_idx = 0
+                for c_el in row_el:
+                    if c_el.tag.rsplit("}", 1)[-1] != "c":
+                        continue
+                    ref = c_el.attrib.get("r", "")
+                    col_idx = _col_index_from_ref(ref) if ref else next_idx
+                    next_idx = col_idx + 1
+                    ctype = c_el.attrib.get("t", "")
+                    val = ""
+                    v_el = next((ch for ch in c_el if ch.tag.rsplit("}", 1)[-1] == "v"), None)
+                    is_el = next((ch for ch in c_el if ch.tag.rsplit("}", 1)[-1] == "is"), None)
+                    if ctype == "s" and v_el is not None and (v_el.text or "").isdigit():
+                        idx = int(v_el.text)
+                        val = shared[idx] if 0 <= idx < len(shared) else ""
+                    elif ctype == "inlineStr" and is_el is not None:
+                        val = _xlsx_collect_text(is_el)
+                    elif ctype == "b" and v_el is not None:
+                        val = "TRUE" if v_el.text == "1" else "FALSE"
+                    elif v_el is not None and v_el.text is not None:
+                        val = v_el.text
+                    row_vals[col_idx] = val.strip()
+                if row_vals:
+                    max_col = max(row_vals)
+                    arr = [row_vals.get(i, "") for i in range(max_col + 1)]
+                    while arr and not arr[-1]:
+                        arr.pop()
+                    if any(arr):
+                        rows.append(arr)
+            if rows:
+                result.append((sname, rows))
+        return result
+
+
+def parse_csv_rows(raw: bytes) -> list[list[str]]:
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    sample = "\n".join(lines[:10])
+    delim = ";"
+    try:
+        delim = csv.Sniffer().sniff(sample, delimiters=";,\t|").delimiter
+    except csv.Error:
+        counts = {d: lines[0].count(d) for d in (";", ",", "\t", "|")}
+        best = max(counts, key=counts.get)
+        delim = best if counts[best] > 0 else ","
+    reader = csv.reader(lines, delimiter=delim)
+    rows = []
+    for row in reader:
+        cleaned = [c.strip() for c in row]
+        while cleaned and not cleaned[-1]:
+            cleaned.pop()
+        if any(cleaned):
+            rows.append(cleaned)
+    return rows
+
+
+def build_xlsx_bytes(sheets: list[tuple[str, list[list[str]]]]) -> bytes:
+    """Собирает минимальный валидный .xlsx (inlineStr, совместим с Excel / Google Sheets / LibreOffice)."""
+    def xml_clean(v: str) -> str:
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(v))
+
+    def col_name(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        overrides = "\n".join(
+            f'  <Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            for i in range(1, len(sheets) + 1)
+        )
+        zf.writestr("[Content_Types].xml", (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            f'{overrides}</Types>'
+        ))
+        zf.writestr("_rels/.rels", (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        ))
+        wb_sheets = "\n".join(
+            f'    <sheet name="{html.escape(xml_clean(name)[:31])}" sheetId="{i}" r:id="rId{i}"/>'
+            for i, (name, _) in enumerate(sheets, 1)
+        )
+        zf.writestr("xl/workbook.xml", (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{wb_sheets}</sheets></workbook>'
+        ))
+        wb_rels = "\n".join(
+            f'  <Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(sheets) + 1)
+        )
+        zf.writestr("xl/_rels/workbook.xml.rels", (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'{wb_rels}'
+            f'<Relationship Id="rId{len(sheets) + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            '</Relationships>'
+        ))
+        zf.writestr("xl/styles.xml", (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2">'
+            '<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+            '<xf numFmtId="49" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>'
+            '</cellXfs>'
+            '</styleSheet>'
+        ))
+        for sidx, (_, rows) in enumerate(sheets, 1):
+            row_xml = []
+            for r_i, row in enumerate(rows, 1):
+                cells = []
+                style = ' s="1"' if r_i == 1 else ' s="0"'
+                for c_i, val in enumerate(row):
+                    if val is None or val == "":
+                        continue
+                    txt = html.escape(xml_clean(str(val)), quote=False)
+                    cells.append(f'<c r="{col_name(c_i)}{r_i}" t="inlineStr"{style}><is><t xml:space="preserve">{txt}</t></is></c>')
+                row_xml.append(f'<row r="{r_i}">{"".join(cells)}</row>')
+            zf.writestr(f"xl/worksheets/sheet{sidx}.xml", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml)}</sheetData></worksheet>'
+            ))
+    return buf.getvalue()
+
+
+def build_template_xlsx(catalog: dict) -> bytes:
+    prods = catalog.get("products", [])
+    sample_id = prods[0]["id"] if prods else "id_tovara"
+    sample_name = prods[0]["name"] if prods else "Пример товара"
+    rows = [
+        ["Товар", "Логин", "Пароль", "Почта", "2FA", "Примечание"],
+        [sample_id, "user1@example.com", "Pass12345!", "mail1@rambler.ru", "", "Пример заполнения (можно писать ID или точное название товара)"],
+        [sample_name, "user2@example.com", "Pass67890!", "", "JBSWY3DPEHPK3PXP", ""],
+    ]
+    ref_rows = [["ID", "Название", "Категория", "Цена", "Остаток"]]
+    for p in prods:
+        st = stock_of(p["id"])
+        ref_rows.append([p["id"], p["name"], p["category"], f"{p['price']} {catalog.get('currency', PAY_SIGN)}",
+                         str(st) if st is not None else "без лимита"])
+    return build_xlsx_bytes([("Аккаунты", rows), ("Товары (справка)", ref_rows)])
+
+
+def _rows_to_accounts(rows: list[list[str]], catalog: dict, target_pid: str | None = None, sheet_name: str = "") -> tuple[dict[str, list], list, dict[str, int]]:
+    """Превращает строки таблицы в (grouped_by_pid, unassigned_entries, unknown_products)."""
+    if not rows:
+        return {}, [], {}
+    by_id = {p["id"]: p["id"] for p in catalog.get("products", [])}
+    by_name = {p["name"].strip().lower(): p["id"] for p in catalog.get("products", [])}
+
+    def resolve_pid(raw_ref: str) -> str | None:
+        key = (raw_ref or "").strip()
+        if not key:
+            return None
+        return by_id.get(key) or by_name.get(key.lower())
+
+    header = rows[0]
+    roles = [_match_header_role(h) for h in header]
+    has_header = any(r in ("product", "login", "password") for r in roles)
+    if not has_header and len(header) == 1 and _is_email_col(header[0]):
+        has_header = True
+        roles = ["login"]
+
+    prod_col: int | None = None
+    login_col: int | None = None
+    pass_col: int | None = None
+    col_labels = list(header)
+    data_rows = rows[1:] if has_header else rows
+
+    if has_header:
+        for i, role in enumerate(roles):
+            if role == "product" and prod_col is None:
+                prod_col = i
+            elif role == "login" and login_col is None:
+                login_col = i
+            elif role == "password" and pass_col is None:
+                pass_col = i
+        if login_col is None:
+            for i, h in enumerate(header):
+                if _is_email_col(h):
+                    login_col = i
+                    break
+        if login_col is None and pass_col is not None:
+            login_col = next((i for i in range(len(header)) if i not in (prod_col, pass_col)), None)
+
+    sheet_pid = target_pid or resolve_pid(sheet_name)
+    grouped: dict[str, list] = {}
+    unassigned: list = []
+    unknown: dict[str, int] = {}
+
+    for row in data_rows:
+        if not any(row):
+            continue
+        if len(row) >= 3 and (row[1].strip(), row[2].strip()) in (("user1@example.com", "Pass12345!"), ("user2@example.com", "Pass67890!")):
+            continue
+        if len(row) >= 6 and "пример заполнения" in row[5].lower():
+            continue
+
+        row_pid = target_pid
+        if prod_col is not None and not target_pid:
+            raw_prod = row[prod_col].strip() if prod_col < len(row) else ""
+            if raw_prod:
+                row_pid = resolve_pid(raw_prod)
+                if not row_pid:
+                    unknown[raw_prod] = unknown.get(raw_prod, 0) + 1
+                    continue
+        if not row_pid:
+            row_pid = sheet_pid
+
+        entry = None
+        if has_header:
+            login_val = row[login_col].strip() if (login_col is not None and login_col < len(row)) else ""
+            pass_val = row[pass_col].strip() if (pass_col is not None and pass_col < len(row)) else ""
+            extras = []
+            for i, val in enumerate(row):
+                v = val.strip()
+                if not v or i in (prod_col, login_col, pass_col):
+                    continue
+                lbl = col_labels[i].strip() if i < len(col_labels) and col_labels[i].strip() else f"Доп. {len(extras) + 1}"
+                extras.append((lbl, v))
+            if login_val and not pass_val and not extras:
+                entry = parse_account_line(login_val)
+            elif login_val or pass_val or extras:
+                if login_val or pass_val:
+                    entry = {"login": login_val, "password": pass_val, **({"extra": extras} if extras else {})}
+                else:
+                    entry = {"extra": extras}
+        else:
+            if len(row) == 1:
+                entry = parse_account_line(row[0])
+            else:
+                off = 0
+                if not target_pid and not sheet_pid and len(row) >= 3:
+                    guessed = resolve_pid(row[0])
+                    if guessed:
+                        row_pid = guessed
+                        off = 1
+                login_val = row[off].strip()
+                pass_val = row[off + 1].strip() if off + 1 < len(row) else ""
+                extras = [(f"Доп. {i}", v.strip()) for i, v in enumerate(row[off + 2:], 1) if v.strip()]
+                if login_val or pass_val or extras:
+                    entry = {"login": login_val, "password": pass_val, **({"extra": extras} if extras else {})}
+
+        if not entry:
+            continue
+        if row_pid:
+            grouped.setdefault(row_pid, []).append(entry)
+        else:
+            unassigned.append(entry)
+
+    return grouped, unassigned, unknown
+
+
+def parse_accounts_upload(filename: str, raw: bytes, catalog: dict, target_pid: str | None = None) -> tuple[dict[str, list], list, dict[str, int]]:
+    """Читает загруженную таблицу (.xlsx, .csv, .tsv, .txt) и раскладывает аккаунты по товарам."""
+    ext = Path(filename or "").suffix.lower()
+    if ext == ".xls":
+        raise ValueError("Старый формат .xls не поддерживается — пересохраните таблицу в Excel как .xlsx или .csv.")
+    if ext == ".xlsx":
+        sheets = parse_xlsx_sheets(raw)
+        grouped: dict[str, list] = {}
+        unassigned: list = []
+        unknown: dict[str, int] = {}
+        for sname, rows in sheets:
+            if sname.strip().lower() == "товары (справка)":
+                continue
+            g, u, unk = _rows_to_accounts(rows, catalog, target_pid=target_pid, sheet_name=sname)
+            for pid, items in g.items():
+                grouped.setdefault(pid, []).extend(items)
+            unassigned.extend(u)
+            for k, v in unk.items():
+                unknown[k] = unknown.get(k, 0) + v
+        return grouped, unassigned, unknown
+    if ext in (".csv", ".tsv"):
+        rows = parse_csv_rows(raw)
+        return _rows_to_accounts(rows, catalog, target_pid=target_pid)
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("Не удалось прочитать текстовый файл в UTF-8 или Windows-1251.")
+    entries = [parse_account_line(ln) for ln in text.splitlines() if ln.strip()]
+    entries = [e for e in entries if e]
+    if target_pid:
+        return {target_pid: entries} if entries else {}, [], {}
+    return {}, entries, {}
+
+
 def take_delivery(order: dict) -> tuple[list[dict], list[str]]:
-    """Собирает выдачу по заказу и забирает ключи со склада. Возвращает (что отправить, что выдать вручную)."""
+    """Собирает выдачу по заказу и забирает уникальные аккаунты/ключи со склада."""
     parts, manual = [], []
     for item in order.get("items", []):
         cfg = delivery.get(item["id"]) or {}
         if not (cfg.get("text") or cfg.get("files") or cfg.get("keys") is not None):
             manual.append(item["name"])
             continue
-        body = [html.escape(cfg["text"])] if cfg.get("text") else []
+        head = f"📦 <b>{html.escape(item['name'])}</b>"
+        intro = [html.escape(cfg["text"])] if cfg.get("text") else []
+        blocks: list[tuple[str, list[dict]]] = []
         if cfg.get("keys") is not None:
             got = [cfg["keys"].pop(0) for _ in range(min(item["qty"], len(cfg["keys"])))]
-            body += [f"🔑 <code>{html.escape(k)}</code>" for k in got]
+            record_issued(cfg, got)
+            for idx, entry in enumerate(got, 1):
+                if isinstance(entry, dict):
+                    fields = account_fields(entry)
+                    title = f"👤 <b>Аккаунт №{idx}</b>" if len(got) > 1 else "👤 <b>Данные аккаунта</b>"
+                    lines = [title] + [f"{html.escape(lbl)}: <code>{html.escape(val)}</code>" for lbl, val in fields]
+                    creds = [{"label": lbl if len(got) == 1 else f"{lbl} #{idx}", "value": val} for lbl, val in fields]
+                    blocks.append(("\n".join(lines), creds))
+                else:
+                    val = str(entry)
+                    blocks.append((f"🔑 <code>{html.escape(val)}</code>", [{"label": item["name"] if len(got) == 1 else f"Ключ #{idx}", "value": val}]))
             if len(got) < item["qty"]:
-                manual.append(f"{item['name']}: не хватило ключей ({item['qty'] - len(got)})")
+                manual.append(f"{item['name']}: не хватило позиций ({item['qty'] - len(got)})")
+
         files = cfg.get("files", [])
-        if body or files:
-            head = f"📦 <b>{html.escape(item['name'])}</b>"
-            parts.append({"t": "text", "v": head + ("\n\n" + "\n".join(body) if body else "")})
+        if intro or blocks or files:
+            cur_lines = [head, *intro]
+            cur_creds: list[dict] = []
+            cur_len = len("\n\n".join(cur_lines))
+            if not blocks:
+                parts.append({"t": "text", "v": "\n\n".join(cur_lines)})
+            else:
+                for btext, bcreds in blocks:
+                    add_len = len(btext) + 2
+                    if cur_lines and cur_len + add_len > 3400 and cur_creds:
+                        parts.append({"t": "text", "v": "\n\n".join(cur_lines), "creds": cur_creds})
+                        cur_lines = [head + " (продолжение)", btext]
+                        cur_creds = list(bcreds)
+                        cur_len = len("\n\n".join(cur_lines))
+                    else:
+                        cur_lines.append(btext)
+                        cur_creds.extend(bcreds)
+                        cur_len += add_len
+                parts.append({"t": "text", "v": "\n\n".join(cur_lines), **({"creds": cur_creds} if cur_creds else {})})
             parts += [{"t": "file", "v": f, "cap": item["name"]} for f in files]
     return parts, manual
 
@@ -852,6 +1409,9 @@ async def api_pay(request: web.Request) -> web.Response:
     order, method = own_order(body, user), str(body.get("method", ""))
     if not order or order["status"] != "pending" or method not in dict(methods_for(order)):
         return json_error("Заказ не найден или уже закрыт.", 404)
+    short = ensure_order_reserve(order)
+    if short:
+        return json_error(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", 409)
     buyer = SimpleNamespace(id=user["id"], username=user.get("username"),
                             full_name=" ".join(filter(None, [user.get("first_name"), user.get("last_name")])))
     try:
@@ -906,6 +1466,7 @@ async def api_my(request: web.Request) -> web.Response:
                "date": int(o.get("paid_at", o["created"])),
                "items": [{"name": i["name"], "qty": i["qty"]} for i in o.get("items", [])],
                "access": [plain(p["v"]) for p in delivered if p["t"] == "text"],
+               "creds": [c for p in delivered if p["t"] == "text" for c in p.get("creds", [])],
                "files": sum(1 for p in delivered if p["t"] == "file")}
         if o["status"] == "pending":
             row["methods"] = [{"key": k, "label": label} for k, label in methods_for(o)]
@@ -999,17 +1560,23 @@ class Broadcast(StatesGroup):
     wait = State()
 
 
+class AccountsWait(StatesGroup):
+    wait = State()
+
+
 @admin.message(Command("admin"))
 async def admin_help(message: Message) -> None:
     await message.answer(
         "<b>Админ-панель</b>\n"
-        "/products — список товаров и их id\n"
+        "/products — список товаров, id и остатки\n"
         "/orders — последние заказы и оплаты\n"
         "/order <code>номер</code> — подробности заказа\n"
         "/stats — выручка и популярные товары\n"
+        "/accounts — аккаунты (логин/пароль) и загрузка таблиц .xlsx/.csv\n"
+        "/template — скачать шаблон Excel (.xlsx) для аккаунтов\n"
         "/delivery — что выдаётся после оплаты; <code>/delivery id текст</code> задаёт текст\n"
-        "/keys <code>id</code> — добавить ключи (каждый с новой строки)\n"
-        "/file <code>id</code> — прикрепить файл к товару\n"
+        "/keys <code>id</code> — добавить ключи или строки <code>логин:пароль</code>\n"
+        "/file <code>id</code> — прикрепить общий файл к товару\n"
         "/refund <code>номер</code> — отметить возврат\n"
         "/promo — промокоды и скидки\n"
         "/broadcast — рассылка пользователям бота\n"
@@ -1031,8 +1598,11 @@ async def admin_help(message: Message) -> None:
 @admin.message(Command("products"))
 async def list_products(message: Message) -> None:
     catalog, _ = await read_catalog()
-    lines = [f"<code>{p['id']}</code> · {html.escape(p['name'])} · {p['price']} {catalog['currency']}"
-             for p in catalog["products"]]
+    lines = []
+    for p in catalog["products"]:
+        st = stock_of(p["id"])
+        st_lbl = " · ∞" if st is None else (f" · 📦 {st} шт." if st > 0 else " · ❌ 0 шт.")
+        lines.append(f"<code>{p['id']}</code> · {html.escape(p['name'])} · {p['price']} {catalog['currency']}{st_lbl}")
     await message.answer("\n".join(lines) or "Товаров нет. Добавьте: /add")
 
 
@@ -1304,11 +1874,11 @@ async def cmd_delivery(message: Message, command: CommandObject) -> None:
             if cfg.get("text"):
                 what.append("текст")
             if cfg.get("keys") is not None:
-                what.append(f"ключей: {len(cfg['keys'])}")
+                what.append(f"аккаунтов/ключей: {len(cfg['keys'])}")
             if cfg.get("files"):
                 what.append(f"файлов: {len(cfg['files'])}")
             lines.append(f"<code>{pid}</code> · {html.escape(product['name'])} · {', '.join(what) or 'не настроено, выдаёте вручную'}")
-        await message.answer("\n".join(lines) + "\n\n/delivery id текст · /keys id · /file id")
+        await message.answer("\n".join(lines) + "\n\n/delivery id текст · /accounts id · /keys id · /file id")
         return
     if parts[0] not in known:
         await message.answer("Нет товара с таким id. Список: /products")
@@ -1325,11 +1895,334 @@ async def cmd_delivery(message: Message, command: CommandObject) -> None:
     await message.answer("✅ Сохранено. Текст хранится только на сервере, в GitHub он не попадает.")
 
 
+def _mask_secret(val: str) -> str:
+    s = str(val or "")
+    if len(s) <= 2:
+        return "***"
+    if len(s) <= 5:
+        return s[0] + "***"
+    return s[:2] + "***" + s[-1]
+
+
+def _commit_import(grouped: dict[str, list], unknown: dict[str, int], catalog: dict) -> str:
+    by_id = {p["id"]: p for p in catalog.get("products", [])}
+    lines = []
+    total_added, total_dupes = 0, 0
+    for pid, entries in grouped.items():
+        if pid not in by_id:
+            continue
+        added, dupes = add_accounts_to_product(pid, entries)
+        total_added += added
+        total_dupes += dupes
+        pname = html.escape(by_id[pid]["name"])
+        left = stock_of(pid)
+        dup_note = f", дублей/уже выдано: {dupes}" if dupes else ""
+        lines.append(f"• <b>{pname}</b> (<code>{pid}</code>): +{added}{dup_note} → всего {left} шт.")
+    head = f"✅ <b>Загружено аккаунтов: {total_added}</b>" + (f" (пропущено дублей: {total_dupes})" if total_dupes else "")
+    body = "\n".join(lines) if lines else "Новых уникальных аккаунтов не найдено."
+    if unknown:
+        unk = ", ".join(f"{html.escape(k)} ({v})" for k, v in list(unknown.items())[:10])
+        body += f"\n\n⚠️ Не найдены в каталоге (пропущены): {unk}"
+    return f"{head}\n\n{body}"
+
+
+async def _download_doc(message: Message, bot: Bot) -> bytes:
+    doc = message.document
+    if not doc:
+        raise ValueError("Файл не найден.")
+    if doc.file_size and doc.file_size > MAX_IMPORT_BYTES:
+        raise ValueError("Файл слишком большой (максимум 5 МБ).")
+    file = await bot.get_file(doc.file_id)
+    buffer = await bot.download_file(file.file_path)
+    return buffer.read()
+
+
+def _store_pending_import(payload: dict) -> str:
+    now = time.time()
+    for k in [k for k, v in PENDING_IMPORTS.items() if now - v.get("ts", 0) > 1800]:
+        del PENDING_IMPORTS[k]
+    tok = secrets.token_hex(4)
+    PENDING_IMPORTS[tok] = {**payload, "ts": now}
+    return tok
+
+
+async def _handle_table_import(message: Message, bot: Bot, target_pid: str | None = None, auto_commit: bool = False) -> None:
+    doc = message.document
+    fname = doc.file_name or "accounts.xlsx"
+    try:
+        raw = await _download_doc(message, bot)
+        catalog, _ = await read_catalog()
+        grouped, unassigned, unknown = parse_accounts_upload(fname, raw, catalog, target_pid=target_pid)
+    except Exception as e:
+        await message.answer(f"Не удалось прочитать таблицу «{html.escape(fname)}»: {html.escape(str(e))}")
+        return
+
+    if target_pid:
+        if not grouped.get(target_pid):
+            await message.answer("В файле не найдено ни одного аккаунта. Проверьте колонки или скачайте шаблон: /template")
+            return
+        await message.answer(_commit_import(grouped, unknown, catalog))
+        return
+
+    if grouped and auto_commit and not unassigned:
+        await message.answer(_commit_import(grouped, unknown, catalog))
+        return
+
+    by_id = {p["id"]: p for p in catalog.get("products", [])}
+    if grouped:
+        tok = _store_pending_import({"mode": "grouped", "grouped": grouped, "unknown": unknown})
+        lines = []
+        total_n = 0
+        for pid, items in grouped.items():
+            total_n += len(items)
+            cfg = delivery.get(pid, {})
+            existing = {account_hash(x) for x in (cfg.get("keys") or [])} | set(cfg.get("issued", []))
+            fresh = sum(1 for x in items if account_fields(x) and account_hash(x) not in existing)
+            dupes = len(items) - fresh
+            dup_s = f" (дублей: {dupes})" if dupes else ""
+            lines.append(f"• <b>{html.escape(by_id[pid]['name'])}</b> (<code>{pid}</code>): +{fresh} новых{dup_s}")
+        msg = f"📊 <b>Таблица {html.escape(fname)}</b>\n\n" + "\n".join(lines)
+        if unknown:
+            unk = ", ".join(f"{html.escape(k)} ({v})" for k, v in list(unknown.items())[:8])
+            msg += f"\n\n⚠️ Не найдены в каталоге (пропущены): {unk}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"✅ Загрузить ({total_n} строк)", callback_data=f"imp:go:{tok}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"imp:cancel:{tok}"),
+        ]])
+        await message.answer(msg, reply_markup=kb)
+        return
+
+    if unassigned:
+        prods = catalog.get("products", [])
+        if not prods:
+            await message.answer(f"В таблице {len(unassigned)} аккаунтов, но в каталоге пока нет товаров. Добавьте товар через /add и отправьте файл снова.")
+            return
+        tok = _store_pending_import({"mode": "pick", "unassigned": unassigned, "unknown": unknown})
+        rows = [[InlineKeyboardButton(
+            text=f"{p['name']} ({stock_of(p['id']) if stock_of(p['id']) is not None else '∞'})",
+            callback_data=f"imp:pick:{tok}:{p['id']}"
+        )] for p in prods[:20]]
+        rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data=f"imp:cancel:{tok}")])
+        note = "\n<i>Показаны первые 20 товаров. Для остальных используйте /accounts id.</i>" if len(prods) > 20 else ""
+        await message.answer(
+            f"📊 В файле <b>{html.escape(fname)}</b> найдено позиций: <b>{len(unassigned)}</b>.\n"
+            f"Колонка «Товар» не найдена — выберите товар, куда их загрузить:{note}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    hint = ""
+    if unknown:
+        unk = ", ".join(f"{html.escape(k)} ({v})" for k, v in list(unknown.items())[:8])
+        hint = f"\n\nНе найдены товары из таблицы: {unk}\nДобавьте их через /add или укажите точные ID/названия."
+    await message.answer(f"В файле <b>{html.escape(fname)}</b> не удалось найти аккаунты.{hint}\nСкачать готовый шаблон: /template")
+
+
+@admin.message(Command("template"))
+async def cmd_template(message: Message, bot: Bot) -> None:
+    catalog, _ = await read_catalog()
+    raw = build_template_xlsx(catalog)
+    await bot.send_document(
+        message.from_user.id,
+        BufferedInputFile(raw, filename="shablon-akkauntov.xlsx"),
+        caption="📋 Шаблон таблицы аккаунтов (.xlsx).\n"
+                "Заполните лист «Аккаунты» (ID или точное название товара есть на втором листе «Товары (справка)») "
+                "и просто скиньте файл обратно в этот чат.",
+    )
+
+
+@admin.message(Command("accounts", "import"))
+async def cmd_accounts(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
+    catalog, _ = await read_catalog()
+    known = {p["id"]: p for p in catalog["products"]}
+    args = (command.args or "").strip()
+    parts = args.split()
+
+    if message.document:
+        target_pid = parts[0] if parts and parts[0] in known else None
+        if parts and not target_pid:
+            await message.answer("Нет товара с таким id. Список: /products")
+            return
+        await _handle_table_import(message, bot, target_pid=target_pid, auto_commit=True)
+        return
+
+    if not parts:
+        lines = []
+        for pid, product in known.items():
+            cfg = delivery.get(pid, {})
+            pool = cfg.get("keys")
+            issued = len(cfg.get("issued", []))
+            st = "не настроен (ручная выдача)" if pool is None else f"в наличии: <b>{len(pool)}</b> · выдано: {issued}"
+            lines.append(f"<code>{pid}</code> · {html.escape(product['name'])} — {st}")
+        await message.answer(
+            "👤 <b>Аккаунты и загрузка таблиц</b>\n\n"
+            + ("\n".join(lines) if lines else "Товаров пока нет. Добавьте первый товар через /add.")
+            + "\n\n<b>Как пополнять:</b>\n"
+            "1. Скиньте файл <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> прямо в чат (или после <code>/accounts id</code>).\n"
+            "2. В строке можно передавать <code>логин:пароль</code>, либо колонки таблицы.\n\n"
+            "Команды:\n"
+            "• /template — скачать готовый Excel-шаблон <code>.xlsx</code>\n"
+            "• <code>/accounts id</code> — загрузить аккаунты в товар\n"
+            "• <code>/accounts id list</code> — посмотреть очередь на выдачу\n"
+            "• <code>/accounts id export</code> — выгрузить остаток в Excel\n"
+            "• <code>/accounts id clear</code> — обнулить остаток\n"
+            "• <code>/accounts id reset</code> — сбросить историю дублей (для тестов)"
+        )
+        return
+
+    pid = parts[0]
+    if pid not in known:
+        await message.answer("Нет товара с таким id. Список: /products")
+        return
+    sub = parts[1].lower() if len(parts) >= 2 else ""
+
+    if sub == "list":
+        cfg = delivery.get(pid, {})
+        pool = cfg.get("keys")
+        issued = len(cfg.get("issued", []))
+        if not pool:
+            await message.answer(f"У «{html.escape(known[pid]['name'])}» сейчас нет аккаунтов в очереди (выдано всего: {issued}).")
+            return
+        preview = []
+        for i, entry in enumerate(pool[:10], 1):
+            fields = account_fields(entry)
+            if isinstance(entry, dict) and fields:
+                shown = []
+                for lbl, val in fields:
+                    shown.append(f"{lbl}: <code>{html.escape(_mask_secret(val) if 'пароль' in lbl.lower() else val)}</code>")
+                preview.append(f"{i}. " + " · ".join(shown))
+            else:
+                preview.append(f"{i}. <code>{html.escape(str(entry))}</code>")
+        more = f"\n… и ещё {len(pool) - 10} шт." if len(pool) > 10 else ""
+        await message.answer(
+            f"📦 <b>{html.escape(known[pid]['name'])}</b> — в наличии {len(pool)} шт. (выдано: {issued}):\n\n"
+            + "\n".join(preview) + more
+        )
+        return
+
+    if sub == "export":
+        pool = delivery.get(pid, {}).get("keys") or []
+        if not pool:
+            await message.answer("Остаток пуст — выгружать нечего.")
+            return
+        extra_cols = []
+        for e in pool:
+            if isinstance(e, dict):
+                for k, _ in (e.get("extra") or []):
+                    if k not in extra_cols:
+                        extra_cols.append(k)
+        rows = [["Товар", "Логин", "Пароль", *extra_cols]]
+        for e in pool:
+            if isinstance(e, dict):
+                emap = dict(e.get("extra") or [])
+                rows.append([pid, str(e.get("login") or ""), str(e.get("password") or ""), *[str(emap.get(c, "")) for c in extra_cols]])
+            else:
+                rows.append([pid, str(e), "", *["" for _ in extra_cols]])
+        raw = build_xlsx_bytes([(known[pid]["name"][:31] or "Остаток", rows)])
+        await bot.send_document(message.from_user.id, BufferedInputFile(raw, filename=f"ostatok-{pid}.xlsx"),
+                                caption=f"📦 Невыданный остаток «{known[pid]['name']}»: {len(pool)} шт.")
+        return
+
+    if sub == "clear":
+        cfg = delivery.setdefault(pid, {})
+        cfg["keys"] = []
+        save_delivery()
+        await message.answer(f"✅ Остаток товара «{html.escape(known[pid]['name'])}» обнулён (0 шт.).\n"
+                             f"Чтобы сделать товар безлимитным (ручная выдача): <code>/keys {pid} clear</code>")
+        return
+
+    if sub in ("reset", "clear_history"):
+        cfg = delivery.setdefault(pid, {})
+        removed = len(cfg.pop("issued", []))
+        save_delivery()
+        await message.answer(f"🧹 История уже выданных аккаунтов для «{html.escape(known[pid]['name'])}» очищена (было записей: {removed}).")
+        return
+
+    # Поддержка /accounts id <строки аккаунтов>
+    rest = args[len(pid):].strip()
+    if rest and ("\n" in (command.args or "") or any(sep in rest for sep in ACCOUNT_DELIMS)):
+        entries = [parse_account_line(ln) for ln in rest.splitlines() if ln.strip()]
+        entries = [e for e in entries if e]
+        await message.answer(_commit_import({pid: entries}, {}, catalog))
+        return
+
+    await state.set_state(AccountsWait.wait)
+    await state.update_data(pid=pid)
+    await message.answer(
+        f"Пришлите файл <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> со списком аккаунтов "
+        f"для «<b>{html.escape(known[pid]['name'])}</b>» — либо вставьте строки сюда в формате:\n"
+        "<code>логин:пароль</code> (по одной строке на аккаунт).\n\nОтмена: /cancel"
+    )
+
+
+@admin.message(AccountsWait.wait, F.document)
+async def accounts_wait_doc(message: Message, state: FSMContext, bot: Bot) -> None:
+    pid = (await state.get_data()).get("pid")
+    await state.clear()
+    await _handle_table_import(message, bot, target_pid=pid, auto_commit=True)
+
+
+@admin.message(AccountsWait.wait, F.text)
+async def accounts_wait_text(message: Message, state: FSMContext) -> None:
+    if message.text.startswith("/"):
+        await message.answer("Сейчас ожидается список аккаунтов или файл. Отмена: /cancel")
+        return
+    pid = (await state.get_data()).get("pid")
+    await state.clear()
+    entries = [parse_account_line(ln) for ln in message.text.splitlines() if ln.strip()]
+    entries = [e for e in entries if e]
+    if not entries:
+        await message.answer("Не нашёл ни одной строки.")
+        return
+    catalog, _ = await read_catalog()
+    await message.answer(_commit_import({pid: entries}, {}, catalog))
+
+
+@admin.message(AccountsWait.wait)
+async def accounts_wait_invalid(message: Message) -> None:
+    await message.answer("Нужен файл (.xlsx, .csv, .txt) или текст со строками аккаунтов. Отмена: /cancel")
+
+
+@admin.callback_query(F.data.startswith("imp:"))
+async def import_callback(call: CallbackQuery) -> None:
+    parts = call.data.split(":", 3)
+    action, tok = parts[1], parts[2]
+    data = PENDING_IMPORTS.pop(tok, None)
+    await call.answer()
+    if action == "cancel" or not data:
+        await call.message.edit_text("Загрузка таблицы отменена." if action == "cancel" else "Данные устарели, отправьте файл заново.")
+        return
+    catalog, _ = await read_catalog()
+    if action == "go" and data.get("mode") == "grouped":
+        report = _commit_import(data["grouped"], data.get("unknown", {}), catalog)
+        await call.message.edit_text(report)
+        return
+    if action == "pick" and len(parts) == 4 and data.get("mode") == "pick":
+        pid = parts[3]
+        if pid not in {p["id"] for p in catalog.get("products", [])}:
+            await call.message.edit_text("Товар больше не найден в каталоге.")
+            return
+        report = _commit_import({pid: data["unassigned"]}, data.get("unknown", {}), catalog)
+        await call.message.edit_text(report)
+        return
+    await call.message.edit_text("Не удалось обработать выбор.")
+
+
 @admin.message(Command("keys"))
-async def cmd_keys(message: Message, command: CommandObject) -> None:
+async def cmd_keys(message: Message, command: CommandObject, bot: Bot) -> None:
+    raw_args = (command.args or "").strip()
+    if message.document:
+        pid = raw_args.split()[0] if raw_args else ""
+        catalog, _ = await read_catalog()
+        if pid not in {p["id"] for p in catalog["products"]}:
+            await message.answer("Укажите id товара в подписи к файлу, например: <code>/keys id</code>")
+            return
+        await _handle_table_import(message, bot, target_pid=pid, auto_commit=True)
+        return
     lines = [line.strip() for line in (command.args or "").splitlines() if line.strip()]
     if not lines:
-        await message.answer("Формат:\n/keys id\nключ1\nключ2\n(каждый ключ с новой строки). Очистить: /keys id clear")
+        await message.answer("Формат:\n/keys id\nключ1 (или логин:пароль)\nключ2\nОчистить: /keys id clear\n"
+                             "Для таблиц Excel/CSV удобнее: /accounts или просто скиньте файл в чат.")
         return
     first = lines[0].split(maxsplit=1)
     pid, keys = first[0], ([first[1]] if len(first) > 1 else []) + lines[1:]
@@ -1340,12 +2233,15 @@ async def cmd_keys(message: Message, command: CommandObject) -> None:
     cfg = delivery.setdefault(pid, {})
     if keys == ["clear"]:
         cfg.pop("keys", None)
-    elif keys:
-        cfg.setdefault("keys", []).extend(keys)
-    save_delivery()
+        save_delivery()
+        await message.answer("✅ Ключи/аккаунты убраны (товар без ограничения по остатку).")
+        return
+    entries = [parse_account_line(k) for k in keys]
+    entries = [e for e in entries if e]
+    added, dupes = add_accounts_to_product(pid, entries)
     left = stock_of(pid)
-    await message.answer("✅ Ключи убраны (товар без ограничения по остатку)." if left is None
-                         else f"✅ Ключей в наличии: {left}. Они хранятся только на сервере.")
+    dup_note = f" Пропущено дублей/уже выданных: {dupes}." if dupes else ""
+    await message.answer(f"✅ Добавлено: {added}.{dup_note} Всего в наличии: {left}. Они хранятся только на сервере.")
 
 
 @admin.message(Command("file"))
@@ -1819,6 +2715,19 @@ async def support_reply(message: Message, bot: Bot) -> None:
         await message.answer(f"Не удалось отправить: {html.escape(str(e))}")
 
 
+@admin.message(StateFilter(None), F.document, ~F.reply_to_message)
+async def admin_document_drop(message: Message, bot: Bot) -> None:
+    if (message.caption or "").startswith("/"):
+        return
+    fname = message.document.file_name or ""
+    ext = Path(fname).suffix.lower()
+    if ext not in (".xlsx", ".csv", ".tsv", ".txt", ".xls"):
+        await message.answer("Для пополнения аккаунтов пришлите таблицу <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> "
+                             "(шаблон: /template).\nЧтобы прикрепить файл к товару — используйте <code>/file id</code>.")
+        return
+    await _handle_table_import(message, bot, target_pid=None, auto_commit=False)
+
+
 # ---------- покупатель ----------
 
 def parse_deeplink_items(raw: str, catalog: dict) -> list[dict]:
@@ -1995,6 +2904,10 @@ async def pay_button(call: CallbackQuery, bot: Bot) -> None:
     if method not in dict(methods_for(order)):
         await call.answer("Этот способ оплаты недоступен.", show_alert=True)
         return
+    short = ensure_order_reserve(order)
+    if short:
+        await call.answer(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", show_alert=True)
+        return
     if method == "stars":
         await call.answer()
         await send_stars_invoice(bot, call.from_user.id, order)
@@ -2098,6 +3011,8 @@ async def main() -> None:
         BotCommand(command="orders", description="Заказы и оплаты"),
         BotCommand(command="order", description="Подробности заказа"),
         BotCommand(command="stats", description="Статистика"),
+        BotCommand(command="accounts", description="Аккаунты и загрузка таблиц"),
+        BotCommand(command="template", description="Скачать шаблон Excel"),
         BotCommand(command="delivery", description="Что выдаётся после оплаты"),
         BotCommand(command="keys", description="Добавить ключи"),
         BotCommand(command="file", description="Прикрепить файл к товару"),
