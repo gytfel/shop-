@@ -34,6 +34,19 @@ from config import (ADMIN_ID, API_PORT, BOT_TOKEN, CRYPTOPAY_API, CRYPTOPAY_TOKE
                     GITHUB_TOKEN, PLATEGA_MERCHANT_ID, PLATEGA_METHODS, PLATEGA_SECRET, STARS_ON, STARS_RUB_RATE, WEBAPP_URL, WEBHOOK_SECRET)
 
 CATALOG_FILE = Path(__file__).with_name("products.json")
+INDEX_FILE = Path(__file__).with_name("index.html")
+
+
+def webapp_menu_url() -> str:
+    """Добавляет версию index.html к ссылке Mini App, чтобы Telegram сбрасывал кэш WebView."""
+    try:
+        ver = hashlib.md5(INDEX_FILE.read_bytes()).hexdigest()[:8]
+    except Exception:
+        return WEBAPP_URL
+    u = urlsplit(WEBAPP_URL)
+    path = u.path if (u.path.endswith("/") or u.path.endswith(".html")) else (u.path + "/")
+    q = f"{u.query}&v={ver}" if u.query else f"v={ver}"
+    return u._replace(path=path, query=q).geturl()
 dp = Dispatcher()
 common, admin, user = Router(), Router(), Router()
 admin.message.filter(F.from_user.id == ADMIN_ID)  # админские команды видит только ADMIN_ID
@@ -2800,7 +2813,8 @@ async def start(message: Message, state: FSMContext) -> None:
 @user.message(Command("shop"))
 async def shop(message: Message) -> None:
     touch_user(message.from_user)
-    await message.answer("Каталог открывается кнопкой Open рядом со строкой ввода.", reply_markup=shop_keyboard())
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=webapp_menu_url()))]])
+    await message.answer("Нажмите кнопку ниже или кнопку Open рядом со строкой ввода:", reply_markup=kb)
 
 
 @user.message(Command("my"))
@@ -3037,7 +3051,7 @@ async def main() -> None:
             await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except Exception:
             logging.exception("Не удалось задать команды админа. Напишите боту /start и перезапустите его")
-    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Open", web_app=WebAppInfo(url=WEBAPP_URL)))
+    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Open", web_app=WebAppInfo(url=webapp_menu_url())))
 
     load_orders()
     load_delivery()
