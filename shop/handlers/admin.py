@@ -658,7 +658,7 @@ async def cmd_accounts(message: Message, command: CommandObject, state: FSMConte
             fields = account_fields(entry)
             if isinstance(entry, dict) and fields:
                 shown = [
-                    f"{lbl}: <code>{html.escape(mask_secret(val) if 'пароль' in lbl.lower() else val)}</code>"
+                    f"{html.escape(lbl)}: <code>{html.escape(mask_secret(val) if 'пароль' in lbl.lower() else val)}</code>"
                     for lbl, val in fields
                 ]
                 preview.append(f"{i}. " + " · ".join(shown))
@@ -693,7 +693,7 @@ async def cmd_accounts(message: Message, command: CommandObject, state: FSMConte
         await bot.send_document(
             message.from_user.id,
             BufferedInputFile(raw, filename=f"ostatok-{pid}.xlsx"),
-            caption=f"📦 Невыданный остаток «{known[pid]['name']}»: {len(pool)} шт.",
+            caption=f"📦 Невыданный остаток «{html.escape(known[pid]['name'])}»: {len(pool)} шт.",
         )
         return
 
