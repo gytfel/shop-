@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
 
-from config import API_PORT, BOT_TOKEN, WEBAPP_URL, WEBHOOK_SECRET
+from config import API_PORT, BOT_TOKEN, MAX_PENDING_PER_USER, WEBAPP_URL, WEBHOOK_SECRET
 from shop.accounts import all_available_stocks, ensure_order_reserve, send_parts
 from shop.catalog import OutOfStock, build_order, read_catalog
 from shop.payments import (
@@ -27,8 +27,9 @@ from shop.payments import (
     stars_link,
     stars_total,
 )
-from shop.state import BACKGROUND, STATE, alert_admin, order_lock, plain
+from shop.state import BACKGROUND, STATE, alert_admin, check_rate_limit, order_lock, plain
 from shop.storage import (
+    count_user_pending_orders,
     get_order,
     list_user_orders,
     save_order,
@@ -103,6 +104,8 @@ async def api_promo(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("promo", user["id"], 12, 60):
+        return json_error("Слишком много проверок промокода. Подождите минуту.", 429)
     catalog, _ = await read_catalog()
     try:
         _, subtotal, items = build_order(body, catalog)
@@ -127,6 +130,14 @@ async def api_order(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("order", user["id"], 5, 60):
+        return json_error("Слишком много заказов подряд. Подождите минуту и попробуйте снова.", 429)
+    if count_user_pending_orders(user["id"]) >= MAX_PENDING_PER_USER:
+        return json_error(
+            f"У вас уже есть {MAX_PENDING_PER_USER} неоплаченных заказа. "
+            "Оплатите или отмените один из них в разделе «Кабинет → История заказов».",
+            429,
+        )
     catalog, _ = await read_catalog()
     try:
         text, subtotal, items = build_order(body, catalog)
@@ -142,7 +153,7 @@ async def api_order(request: web.Request) -> web.Response:
     if not methods_for({"stars": stars}):
         return json_error("Оплата ещё не настроена.", 503)
 
-    name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
+    name = " ".join(" ".join(filter(None, [user.get("first_name"), user.get("last_name")])).split())
     who = f'<a href="tg://user?id={user["id"]}">{html.escape(name) or user["id"]}</a> (ID <code>{user["id"]}</code>)'
     if user.get("username"):
         who += f" (@{user['username']})"
@@ -179,25 +190,32 @@ async def api_pay(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
-    order, method = own_order(body, user), str(body.get("method", ""))
-    if not order or order["status"] != "pending" or method not in dict(methods_for(order)):
+    if not check_rate_limit("pay", user["id"], 8, 60):
+        return json_error("Слишком много попыток оплаты. Подождите немного и попробуйте снова.", 429)
+    pre, method = own_order(body, user), str(body.get("method", ""))
+    if not pre or pre["status"] != "pending" or method not in dict(methods_for(pre)):
         return json_error("Заказ не найден или уже закрыт.", 404)
-    short = ensure_order_reserve(order)
-    if short:
-        return json_error(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", 409)
-    buyer = SimpleNamespace(
-        id=user["id"],
-        username=user.get("username"),
-        full_name=" ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
-    )
-    try:
-        if method == "stars":
-            return web.json_response({"url": await stars_link(STATE["bot"], order), "kind": "invoice"})
-        url = await create_payment(order, method, buyer)
-    except Exception as e:
-        logging.exception("Не удалось создать счёт для заказа %s (%s)", order["id"], method)
-        await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order['id']}: {e}")
-        return json_error("Не удалось создать счёт. Попробуйте другой способ или позже.", 502)
+    oid = pre["id"]
+    async with order_lock(oid):
+        order = own_order(body, user)
+        if not order or order["status"] != "pending" or method not in dict(methods_for(order)):
+            return json_error("Заказ не найден или уже закрыт.", 404)
+        short = ensure_order_reserve(order)
+        if short:
+            return json_error(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", 409)
+        buyer = SimpleNamespace(
+            id=user["id"],
+            username=user.get("username"),
+            full_name=" ".join(" ".join(filter(None, [user.get("first_name"), user.get("last_name")])).split()),
+        )
+        try:
+            if method == "stars":
+                return web.json_response({"url": await stars_link(STATE["bot"], order), "kind": "invoice"})
+            url = await create_payment(order, method, buyer)
+        except Exception as e:
+            logging.exception("Не удалось создать счёт для заказа %s (%s)", order["id"], method)
+            await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order['id']}: {e}")
+            return json_error("Не удалось создать счёт. Попробуйте другой способ или позже.", 502)
     return web.json_response({"url": url, "kind": "telegram" if method == "crypto" else "web"})
 
 
@@ -263,6 +281,11 @@ async def api_resend(request: web.Request) -> web.Response:
     order = own_order(body, user)
     if not order or order["status"] != "paid" or not order.get("delivered"):
         return json_error("Выдача по этому заказу не найдена.", 404)
+    if (
+        not check_rate_limit("resend_ord", (user["id"], order["id"]), 1, 20)
+        or not check_rate_limit("resend_usr", user["id"], 4, 60)
+    ):
+        return json_error("Подождите 20 секунд перед повторной отправкой выдачи.", 429)
     await send_parts(STATE["bot"], user["id"], order["delivered"])
     return web.json_response({"ok": True})
 
@@ -275,6 +298,8 @@ async def api_cancel(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("cancel", user["id"], 10, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     order = own_order(body, user)
     if not order or order["status"] != "pending":
         return json_error("Заказ не найден или уже закрыт.", 404)

@@ -21,7 +21,7 @@ from shop.payments import (
     place_order,
     send_stars_invoice,
 )
-from shop.state import alert_admin, order_lock, shop_keyboard, webapp_menu_url
+from shop.state import alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
     get_order,
@@ -143,6 +143,12 @@ async def again_button(call: CallbackQuery, bot: Bot) -> None:
     if not order or order["user_id"] != call.from_user.id or order["status"] != "paid" or not order.get("delivered"):
         await call.answer("Не нашёл выдачу по этому заказу.", show_alert=True)
         return
+    if (
+        not check_rate_limit("resend_ord", (call.from_user.id, order["id"]), 1, 20)
+        or not check_rate_limit("resend_usr", call.from_user.id, 4, 60)
+    ):
+        await call.answer("Подождите 20 секунд перед повторной отправкой.", show_alert=True)
+        return
     await call.answer("Отправляю…")
     await send_parts(bot, call.from_user.id, order["delivered"])
 
@@ -161,7 +167,8 @@ async def support_send(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     await state.clear()
     sender = message.from_user
-    who = f'<a href="tg://user?id={sender.id}">{html.escape(sender.full_name) or sender.id}</a>'
+    clean_name = " ".join((sender.full_name or "").split())
+    who = f'<a href="tg://user?id={sender.id}">{html.escape(clean_name) or sender.id}</a>'
     if sender.username:
         who += f" (@{sender.username})"
     head = f"💬 <b>Сообщение от</b> {who}\nID: {sender.id}"
@@ -205,6 +212,9 @@ async def unsub_button(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("cancel_order:"))
 async def cancel_order_button(call: CallbackQuery) -> None:
+    if not check_rate_limit("cancel", call.from_user.id, 10, 60):
+        await call.answer("Слишком много запросов. Подождите немного.", show_alert=True)
+        return
     order_id = call.data.split(":", 1)[1]
     order = get_order(order_id)
     if not order or order["user_id"] != call.from_user.id or order["status"] != "pending":
@@ -225,29 +235,40 @@ async def cancel_order_button(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("pay:"))
 async def pay_button(call: CallbackQuery, bot: Bot) -> None:
+    if not check_rate_limit("pay", call.from_user.id, 8, 60):
+        await call.answer("Слишком много попыток оплаты. Подождите немного.", show_alert=True)
+        return
     _, order_id, method = call.data.split(":", 2)
-    order = get_order(order_id)
-    if not order or order["user_id"] != call.from_user.id or order["status"] != "pending":
+    pre = get_order(order_id)
+    if not pre or pre["user_id"] != call.from_user.id or pre["status"] != "pending":
         await call.answer("Заказ уже оплачен, закрыт или не найден.", show_alert=True)
         return
-    if method not in dict(methods_for(order)):
+    if method not in dict(methods_for(pre)):
         await call.answer("Этот способ оплаты недоступен.", show_alert=True)
         return
-    short = ensure_order_reserve(order)
-    if short:
-        await call.answer(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", show_alert=True)
-        return
-    if method == "stars":
-        await call.answer()
-        await send_stars_invoice(bot, call.from_user.id, order)
-        return
-    try:
-        url = await create_payment(order, method, call.from_user)
-    except Exception as e:
-        logging.exception("Не удалось создать счёт для заказа %s (%s)", order_id, method)
-        await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order_id}: {e}")
-        await call.answer("Не удалось создать счёт. Попробуйте другой способ или позже.", show_alert=True)
-        return
+    async with order_lock(order_id):
+        order = get_order(order_id)
+        if not order or order["user_id"] != call.from_user.id or order["status"] != "pending":
+            await call.answer("Заказ уже оплачен, закрыт или не найден.", show_alert=True)
+            return
+        if method not in dict(methods_for(order)):
+            await call.answer("Этот способ оплаты недоступен.", show_alert=True)
+            return
+        short = ensure_order_reserve(order)
+        if short:
+            await call.answer(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", show_alert=True)
+            return
+        if method == "stars":
+            await call.answer()
+            await send_stars_invoice(bot, call.from_user.id, order)
+            return
+        try:
+            url = await create_payment(order, method, call.from_user)
+        except Exception as e:
+            logging.exception("Не удалось создать счёт для заказа %s (%s)", order_id, method)
+            await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order_id}: {e}")
+            await call.answer("Не удалось создать счёт. Попробуйте другой способ или позже.", show_alert=True)
+            return
     await call.answer()
     await call.message.answer(
         f"Оплата заказа №{order_id}, {METHOD_LABELS[method]}.\nПосле оплаты бот сам пришлёт подтверждение (до минуты).",

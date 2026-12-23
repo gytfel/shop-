@@ -13,6 +13,7 @@ from config import (
     ADMIN_ID,
     CRYPTOPAY_API,
     CRYPTOPAY_TOKEN,
+    MAX_PENDING_PER_USER,
     PLATEGA_MERCHANT_ID,
     PLATEGA_METHODS,
     PLATEGA_SECRET,
@@ -20,12 +21,13 @@ from config import (
 )
 from shop.accounts import available_stock, build_delivery_parts, send_parts
 from shop.catalog import OutOfStock, build_order, read_catalog
-from shop.state import STATE, alert_admin, cleanup_order_locks, order_lock, shop_keyboard
+from shop.state import STATE, alert_admin, check_rate_limit, cleanup_order_locks, order_lock, shop_keyboard
 from shop.storage import (
     ORDER_TTL,
     PAY_SIGN,
     append_order_pay,
     commit_paid_order,
+    count_user_pending_orders,
     current_stars_rate,
     get_order,
     get_promo,
@@ -410,6 +412,10 @@ def new_order_id() -> str:
 
 
 async def place_order(message: Message, bot: Bot, data: dict) -> None:
+    buyer = message.from_user
+    if not check_rate_limit("order", buyer.id, 5, 60):
+        await message.answer("Слишком много заказов подряд. Подождите минуту и попробуйте снова.")
+        return
     catalog, _ = await read_catalog()
     try:
         order_text, total, items = build_order(data, catalog)
@@ -421,8 +427,8 @@ async def place_order(message: Message, bot: Bot, data: dict) -> None:
         await message.answer("Не получилось прочитать заказ. Откройте магазин и попробуйте ещё раз.")
         return
 
-    buyer = message.from_user
-    who = f'<a href="tg://user?id={buyer.id}">{html.escape(buyer.full_name) or buyer.id}</a> (ID <code>{buyer.id}</code>)'
+    clean_name = " ".join((buyer.full_name or "").split())
+    who = f'<a href="tg://user?id={buyer.id}">{html.escape(clean_name) or buyer.id}</a> (ID <code>{buyer.id}</code>)'
     if buyer.username:
         who += f" (@{buyer.username})"
 
@@ -435,6 +441,13 @@ async def place_order(message: Message, bot: Bot, data: dict) -> None:
             await message.answer("Не удалось передать заказ продавцу. Попробуйте позже.")
             return
         await message.answer(f"✅ Заказ принят! Мы скоро свяжемся с вами.\n\n{order_text}", reply_markup=shop_keyboard())
+        return
+
+    if count_user_pending_orders(buyer.id) >= MAX_PENDING_PER_USER:
+        await message.answer(
+            f"У вас уже есть {MAX_PENDING_PER_USER} неоплаченных заказа. "
+            "Оплатите или отмените один из них (в Кабинете мини-аппа или в напоминании), прежде чем оформлять новый."
+        )
         return
 
     order_id = new_order_id()
