@@ -24,6 +24,7 @@ from shop.storage import (
 
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_XLSX_UNZIP = 20 * 1024 * 1024
+MAX_RESERVE_WINDOW = 60 * 60   # мягкий резерв нельзя бесконечно продлевать дальше 1 ч от создания заказа
 ACCOUNT_DELIMS = ("\t", ";", "|", ":")
 
 
@@ -55,7 +56,7 @@ def all_available_stocks() -> dict[str, int]:
 
 
 def ensure_order_reserve(order: dict) -> str | None:
-    """Проверяет остаток перед выставлением счёта и продлевает мягкий резерв на 15 мин."""
+    """Проверяет остаток перед выставлением счёта и продлевает мягкий резерв (не дольше 1 ч от создания)."""
     asked: dict[str, int] = {}
     names: dict[str, str] = {}
     for item in order.get("items", []):
@@ -67,9 +68,11 @@ def ensure_order_reserve(order: dict) -> str | None:
         total_keys = stock_of(pid)
         if total_keys is not None and need > max(0, total_keys - reserved.get(pid, 0)):
             return names[pid]
-    until = min(order["created"] + ORDER_TTL, time.time() + RESERVE_TTL)
-    order["reserved_until"] = until
-    set_order_reserved_until(order["id"], until)
+    now = time.time()
+    until = min(order["created"] + MAX_RESERVE_WINDOW, now + RESERVE_TTL)
+    if until > now:
+        order["reserved_until"] = until
+        set_order_reserved_until(order["id"], until)
     return None
 
 

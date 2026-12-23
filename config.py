@@ -56,3 +56,6 @@ LOW_STOCK_THRESHOLD = max(0, int(os.getenv("LOW_STOCK_THRESHOLD", "3")))
 # Через сколько минут напоминать покупателю о неоплаченном заказе (0 = отключить; можно менять через /remind).
 REMIND_AFTER_MIN = max(0, int(os.getenv("REMIND_AFTER_MIN", "12")))
 
+# Максимум одновременно активных неоплаченных заказов на одного покупателя (защита от блокировки склада).
+MAX_PENDING_PER_USER = max(1, int(os.getenv("MAX_PENDING_PER_USER", "3")))
+

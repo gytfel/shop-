@@ -551,6 +551,16 @@ def list_pending_orders() -> list[dict]:
     return [_row_to_order(r) for r in rows]
 
 
+def count_user_pending_orders(user_id: int, now: float | None = None) -> int:
+    """Сколько активных (не просроченных) pending-заказов сейчас открыто у пользователя."""
+    now = now or time.time()
+    row = get_conn().execute(
+        "SELECT COUNT(*) AS cnt FROM orders WHERE user_id = ? AND status = 'pending' AND created + ? > ?",
+        (int(user_id), ORDER_TTL, now),
+    ).fetchone()
+    return int(row["cnt"] or 0)
+
+
 def list_recent_orders(limit: int = 10) -> list[dict]:
     rows = get_conn().execute("SELECT * FROM orders ORDER BY created DESC LIMIT ?", (int(limit),)).fetchall()
     return [_row_to_order(r) for r in rows]
@@ -593,13 +603,18 @@ def set_order_reserved_until(order_id: str, until: float) -> None:
 
 
 def append_order_pay(order: dict, pay_entry: dict) -> None:
-    order.setdefault("pay", []).append(pay_entry)
+    """Атомарно добавляет счёт в pay_json, перечитывая актуальный список в транзакции (защита от lost update)."""
     conn = get_conn()
     with conn:
+        row = conn.execute("SELECT pay_json FROM orders WHERE id = ?", (order["id"],)).fetchone()
+        current = json.loads(row["pay_json"] or "[]") if row else list(order.get("pay") or [])
+        if not any(p.get("m") == pay_entry.get("m") and p.get("id") == pay_entry.get("id") for p in current):
+            current.append(pay_entry)
         conn.execute(
             "UPDATE orders SET pay_json = ? WHERE id = ?",
-            (json.dumps(order["pay"], ensure_ascii=False), order["id"]),
+            (json.dumps(current, ensure_ascii=False), order["id"]),
         )
+    order["pay"] = current
 
 
 def active_reserved_counts(exclude_order_id: str | None = None, now: float | None = None) -> dict[str, int]:

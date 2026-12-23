@@ -21,6 +21,31 @@ BACKGROUND: set = set()
 ERROR_ALERTS: dict[str, float] = {}
 ERROR_COOLDOWN = 900
 PENDING_IMPORTS: dict[str, dict] = {}
+RATE_BUCKETS: dict[tuple[str, object], list[float]] = {}
+_RATE_PRUNE_AT: float = 0.0
+
+
+def check_rate_limit(bucket: str, key, limit: int, window: float, now: float | None = None) -> bool:
+    """Sliding-window rate limiter. Возвращает True, если запрос разрешён, False — если лимит превышен."""
+    global _RATE_PRUNE_AT
+    now = now if now is not None else time.monotonic()
+    cutoff = now - window
+    if now >= _RATE_PRUNE_AT:
+        _RATE_PRUNE_AT = now + 120.0
+        for bk in list(RATE_BUCKETS):
+            kept = [t for t in RATE_BUCKETS[bk] if now - t < 300.0]
+            if kept:
+                RATE_BUCKETS[bk] = kept
+            else:
+                RATE_BUCKETS.pop(bk, None)
+    bkey = (bucket, key)
+    hits = [t for t in RATE_BUCKETS.get(bkey, ()) if t > cutoff]
+    if len(hits) >= limit:
+        RATE_BUCKETS[bkey] = hits
+        return False
+    hits.append(now)
+    RATE_BUCKETS[bkey] = hits
+    return True
 
 
 def webapp_menu_url() -> str:
