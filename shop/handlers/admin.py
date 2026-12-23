@@ -1272,14 +1272,31 @@ async def add_finish(message: Message, state: FSMContext, bot: Bot) -> None:
     )
 
 
+def extract_reply_user_id(quoted: str) -> int | None:
+    """Извлекает Telegram ID строго из служебных строк бота, игнорируя имя и текст пользователя."""
+    lines = [ln.strip() for ln in (quoted or "").splitlines()]
+    if len(lines) < 2:
+        return None
+    if lines[0].startswith("💬"):
+        m = re.fullmatch(r"ID:\s*(\d+)", lines[1])
+        return int(m.group(1)) if m else None
+    if lines[0].startswith("💰") and lines[1].startswith("Покупатель:"):
+        m = re.search(r"\(ID\s+(\d+)\)(?:\s+\(@[A-Za-z0-9_]+\))?$", lines[1])
+        return int(m.group(1)) if m else None
+    return None
+
+
 @router.message(StateFilter(None), F.reply_to_message)
 async def support_reply(message: Message, bot: Bot) -> None:
+    r_from = getattr(message.reply_to_message, "from_user", None)
+    if r_from is not None and not getattr(r_from, "is_bot", False):
+        await message.answer("Ответить можно только на сообщения «💬» или уведомления о заказах «💰» от бота (через Reply).")
+        return
     quoted = message.reply_to_message.text or message.reply_to_message.caption or ""
-    found = re.search(r"(?:ID:|ID)\s*(\d+)", quoted) if quoted.startswith(("💬", "💰")) else None
-    if not found:
+    uid = extract_reply_user_id(quoted)
+    if not uid:
         await message.answer("Ответить можно только на сообщения «💬» или уведомления о заказах «💰» (через Reply).")
         return
-    uid = int(found.group(1))
     try:
         if message.text:
             await bot.send_message(uid, f"💬 <b>Ответ продавца:</b>\n\n{html.escape(message.text)}")
