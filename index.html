@@ -154,17 +154,42 @@
   }
 
   /* поиск и категории */
+  .search-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
   .search {
-    display: flex; align-items: center; gap: 10px; padding: 0 16px; height: 52px; margin-bottom: 14px;
+    flex: 1; min-width: 0;
+    display: flex; align-items: center; gap: 10px; padding: 0 12px 0 16px; height: 52px;
     border-radius: 18px; background: var(--card); border: 1px solid var(--line); color: var(--hint);
     -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
     box-shadow: var(--glass-shadow);
-    transition: border-color .2s, box-shadow .2s;
+    scroll-margin-top: 14px;
+    transition: border-color .2s, box-shadow .2s, background .2s;
   }
-  .search:focus-within { border-color: var(--line2); box-shadow: var(--glass-shadow), 0 0 0 3px rgba(37,99,235,.18); }
+  .search:focus-within, body.search-focus .search {
+    background: var(--card2);
+    border-color: var(--line2);
+    box-shadow: var(--glass-shadow), 0 0 0 3px rgba(37,99,235,.26), 0 12px 28px rgba(37,99,235,.22);
+  }
   .search svg, #tabs svg { width: 22px; height: 22px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); font: inherit; font-size: 16px; outline: none; }
+  .search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); font: inherit; font-size: 16px; outline: none; -webkit-appearance: none; appearance: none; }
+  .search input:focus-visible { outline: none; }
+  .search input::-webkit-search-cancel-button { display: none; }
   .search input::placeholder { color: #6e7f9c; }
+  .search-clear {
+    flex: none; width: 26px; height: 26px; border-radius: 50%;
+    display: grid; place-items: center; font-size: 16px; line-height: 1;
+    color: #dbeafe; background: rgba(148,179,224,.18);
+  }
+  .search-cancel {
+    display: none; flex: none; height: 42px; padding: 0 10px;
+    color: var(--accent2); font-size: 15px; font-weight: 600;
+  }
+  body.search-focus .search-cancel { display: inline-flex; align-items: center; }
+  body.search-focus .hero { display: none; }
+  body.kb-open.search-focus #chips { display: none; }
+  body.kb-open #tabs, body.kb-open .bar {
+    opacity: 0; pointer-events: none; transform: translateY(24px);
+  }
+  body.kb-open { padding-bottom: calc(28px + env(safe-area-inset-bottom)); }
   .chips { display: flex; gap: 10px; overflow-x: auto; margin: 0 -14px 18px; padding: 2px 14px 6px; scrollbar-width: none; }
   .chips::-webkit-scrollbar { display: none; }
   .chip { flex: none; min-width: 72px; max-width: 96px; text-align: center; font-size: 12px; font-weight: 500; color: var(--hint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -266,6 +291,7 @@
     background: rgba(10,15,27,.78); border: 1px solid rgba(148,179,224,.2);
     -webkit-backdrop-filter: blur(24px) saturate(165%); backdrop-filter: blur(24px) saturate(165%);
     box-shadow: inset 0 1px 0 rgba(219,234,254,.16), 0 16px 38px rgba(0,0,0,.62);
+    transition: opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1);
   }
   .tab-pill {
     position: absolute; top: 6px; bottom: 6px; left: 6px; width: calc(50% - 9px);
@@ -285,6 +311,7 @@
     position: fixed; z-index: 19; left: 14px; right: 14px; bottom: calc(92px + env(safe-area-inset-bottom));
     height: 54px; padding: 0 20px; border-radius: 18px; font-size: 16px;
     box-shadow: inset 0 1px 0 rgba(255,255,255,.32), 0 12px 30px rgba(37,99,235,.48);
+    transition: opacity .18s ease, transform .2s cubic-bezier(.22,1,.36,1);
   }
   #cart .bar { bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 31; }
   .pop { animation: pop .3s cubic-bezier(.22,1,.36,1); }
@@ -416,10 +443,14 @@
 
 <main id="shop">
   <section class="hero" id="hero"></section>
-  <label class="search">
-    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    <input id="q" placeholder="Найти товар" autocomplete="off">
-  </label>
+  <div class="search-row">
+    <label class="search">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="q" type="text" inputmode="search" enterkeyhint="search" placeholder="Найти товар" autocomplete="off">
+      <button class="search-clear" id="qClear" type="button" aria-label="Очистить" hidden>×</button>
+    </label>
+    <button class="search-cancel" id="qCancel" type="button">Отмена</button>
+  </div>
   <nav class="chips" id="chips"></nav>
   <div class="sec"><h2 id="secTitle">Товары</h2></div>
   <section class="grid" id="grid"><div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div></section>
@@ -711,10 +742,73 @@ function setTab(t) {
   $("tabPill").style.transform = t === "cabinet" ? "translateX(calc(100% + 6px))" : "translateX(0)";
   $("openCart").hidden = t !== "shop" || !count();
   if (tg && tg.HapticFeedback && tg.HapticFeedback.selectionChanged) tg.HapticFeedback.selectionChanged();
+  if (t !== "shop") {
+    $("q").blur();
+    document.body.classList.remove("kb-open");
+    if (!query) document.body.classList.remove("search-focus");
+  }
   if (t === "cabinet") loadCabinet();
 }
 document.querySelectorAll("#tabs button").forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
-$("q").oninput = (e) => { query = e.target.value.trim().toLowerCase(); renderGrid(false); };
+
+let kbTimer = null, searchBlurTimer = null;
+function syncKbClass() {
+  const a = document.activeElement;
+  const typing = Boolean(a && (a.id === "q" || a.id === "promoInput"));
+  document.body.classList.toggle("kb-open", typing);
+}
+function enterSearchFocus() {
+  clearTimeout(kbTimer);
+  clearTimeout(searchBlurTimer);
+  document.body.classList.add("kb-open", "search-focus");
+  const snapTop = () => { if (document.activeElement === $("q")) window.scrollTo(0, 0); };
+  snapTop();
+  requestAnimationFrame(snapTop);
+  setTimeout(snapTop, 120);
+  setTimeout(snapTop, 320);
+}
+function exitSearchFocus(clearText = false) {
+  clearTimeout(kbTimer);
+  clearTimeout(searchBlurTimer);
+  if (clearText) {
+    query = "";
+    $("q").value = "";
+    $("qClear").hidden = true;
+    renderGrid(false);
+  }
+  document.body.classList.remove("search-focus", "kb-open");
+  $("q").blur();
+  if (clearText) window.scrollTo(0, 0);
+}
+$("q").onfocus = enterSearchFocus;
+$("q").onblur = () => {
+  kbTimer = setTimeout(syncKbClass, 40);
+  if (!query) {
+    searchBlurTimer = setTimeout(() => {
+      if (document.activeElement !== $("q") && !query) document.body.classList.remove("search-focus");
+    }, 250);
+  }
+};
+$("q").oninput = (e) => {
+  query = e.target.value.trim().toLowerCase();
+  $("qClear").hidden = !e.target.value;
+  renderGrid(false);
+};
+$("q").onkeydown = (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("q").blur(); }
+};
+$("qClear").onpointerdown = (e) => { e.preventDefault(); };
+$("qClear").onclick = () => {
+  query = "";
+  $("q").value = "";
+  $("qClear").hidden = true;
+  renderGrid(false);
+  $("q").focus();
+};
+$("qCancel").onpointerdown = (e) => { e.preventDefault(); };
+$("qCancel").onclick = () => exitSearchFocus(true);
+$("promoInput").onfocus = () => { clearTimeout(kbTimer); document.body.classList.add("kb-open"); };
+$("promoInput").onblur = () => { kbTimer = setTimeout(syncKbClass, 40); };
 
 /* ---------- страница товара ---------- */
 function syncBack() {
