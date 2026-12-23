@@ -1,0 +1,313 @@
+import asyncio
+import hashlib
+import hmac
+import html
+import json
+import logging
+import time
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
+
+from aiohttp import web
+
+from config import API_PORT, BOT_TOKEN, WEBAPP_URL, WEBHOOK_SECRET
+from shop.accounts import all_available_stocks, ensure_order_reserve, send_parts
+from shop.catalog import OutOfStock, build_order, read_catalog
+from shop.payments import (
+    CRYPTO_ON,
+    PLATEGA_ON,
+    WEBHOOK_ON,
+    PromoError,
+    apply_order_promo,
+    apply_promo,
+    check_now,
+    create_payment,
+    methods_for,
+    new_order_id,
+    stars_link,
+    stars_total,
+)
+from shop.state import BACKGROUND, STATE, alert_admin, order_lock, plain
+from shop.storage import (
+    get_order,
+    list_user_orders,
+    save_order,
+    stars_enabled,
+    touch_user,
+    update_order_status,
+)
+
+ORIGIN = "{0.scheme}://{0.netloc}".format(urlsplit(WEBAPP_URL))
+_WEBAPP_SECRET = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+
+
+def verify_init_data(init_data: str) -> dict | None:
+    """Проверяет подпись Telegram (initData) и возвращает данные пользователя."""
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received = pairs.pop("hash")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        expected = hmac.new(_WEBAPP_SECRET, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received) or time.time() - int(pairs["auth_date"]) > 86400:
+            return None
+        return json.loads(pairs["user"])
+    except Exception:
+        return None
+
+
+def json_error(message: str, status: int = 400) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+@web.middleware
+async def cors(request: web.Request, handler):
+    resp = web.Response(status=204) if request.method == "OPTIONS" else await handler(request)
+    resp.headers.update({
+        "Access-Control-Allow-Origin": ORIGIN,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "600",
+    })
+    return resp
+
+
+async def api_user(request: web.Request) -> tuple[dict | None, dict]:
+    try:
+        body = await request.json()
+        u = verify_init_data(str(body.get("initData", "")))
+        if u:
+            touch_user(u)
+        return u, body
+    except Exception:
+        return None, {}
+
+
+def own_order(body: dict, user: dict) -> dict | None:
+    order = get_order(str(body.get("id", "")))
+    return order if order and order["user_id"] == user["id"] else None
+
+
+async def api_health(request: web.Request) -> web.Response:
+    return web.json_response({
+        "ok": True,
+        "payments": PLATEGA_ON or CRYPTO_ON or stars_enabled(),
+        "stars": stars_enabled(),
+        "platega": PLATEGA_ON,
+        "crypto": CRYPTO_ON,
+        "webhooks": WEBHOOK_ON,
+        "db": "sqlite",
+    })
+
+
+async def api_promo(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    catalog, _ = await read_catalog()
+    try:
+        _, subtotal, items = build_order(body, catalog)
+    except OutOfStock as e:
+        return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return json_error("Не удалось прочитать корзину.")
+    try:
+        code, discount, final_total, label = apply_promo(str(body.get("code", "")), subtotal)
+    except PromoError as e:
+        return json_error(str(e), 400)
+    return web.json_response({
+        "code": code,
+        "discount": discount,
+        "total": final_total,
+        "label": label,
+        "stars": stars_total(items, final_total=final_total, subtotal=subtotal),
+    })
+
+
+async def api_order(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    catalog, _ = await read_catalog()
+    try:
+        text, subtotal, items = build_order(body, catalog)
+        text, total, discount, stars, promo_code = apply_order_promo(
+            text, subtotal, items, str(body.get("promo", "")), catalog["currency"]
+        )
+    except OutOfStock as e:
+        return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
+    except PromoError as e:
+        return json_error(str(e), 400)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return json_error("Не удалось прочитать корзину. Обновите магазин и попробуйте ещё раз.")
+    if not methods_for({"stars": stars}):
+        return json_error("Оплата ещё не настроена.", 503)
+
+    name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
+    who = f'<a href="tg://user?id={user["id"]}">{html.escape(name) or user["id"]}</a> (ID <code>{user["id"]}</code>)'
+    if user.get("username"):
+        who += f" (@{user['username']})"
+
+    order_id = new_order_id()
+    order = {
+        "id": order_id,
+        "user_id": user["id"],
+        "who": who,
+        "text": text,
+        "total": total,
+        "items": items,
+        "stars": stars,
+        "promo": promo_code,
+        "discount": discount,
+        "status": "pending",
+        "created": time.time(),
+        "pay": [],
+        "delivered": [],
+        "reminded": False,
+    }
+    save_order(order)
+    return web.json_response({
+        "id": order_id,
+        "total": total,
+        "stars": stars,
+        "discount": discount,
+        "promo": promo_code,
+        "methods": [{"key": k, "label": label} for k, label in methods_for(order)],
+    })
+
+
+async def api_pay(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    order, method = own_order(body, user), str(body.get("method", ""))
+    if not order or order["status"] != "pending" or method not in dict(methods_for(order)):
+        return json_error("Заказ не найден или уже закрыт.", 404)
+    short = ensure_order_reserve(order)
+    if short:
+        return json_error(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", 409)
+    buyer = SimpleNamespace(
+        id=user["id"],
+        username=user.get("username"),
+        full_name=" ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
+    )
+    try:
+        if method == "stars":
+            return web.json_response({"url": await stars_link(STATE["bot"], order), "kind": "invoice"})
+        url = await create_payment(order, method, buyer)
+    except Exception as e:
+        logging.exception("Не удалось создать счёт для заказа %s (%s)", order["id"], method)
+        await alert_admin(f"create:{method}", f"Не создался счёт {method} для заказа №{order['id']}: {e}")
+        return json_error("Не удалось создать счёт. Попробуйте другой способ или позже.", 502)
+    return web.json_response({"url": url, "kind": "telegram" if method == "crypto" else "web"})
+
+
+async def api_status(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    order = own_order(body, user)
+    if not order:
+        return json_error("Заказ не найден.", 404)
+    return web.json_response({"status": order["status"]})
+
+
+async def api_hook(request: web.Request) -> web.Response:
+    """Сигнал от Platega или CryptoBot. Содержимому не верим: он только запускает проверку статуса у платёжки."""
+    secret = request.match_info.get("secret", "")
+    kind = request.match_info.get("kind", "")
+    if (
+        not WEBHOOK_ON
+        or not hmac.compare_digest(secret.encode(), WEBHOOK_SECRET.encode())
+        or kind not in ("platega", "crypto")
+    ):
+        return json_error("Не найдено", 404)
+    logging.info("Получен вебхук оплаты: %s", kind)
+    task = asyncio.create_task(check_now())
+    BACKGROUND.add(task)
+    task.add_done_callback(BACKGROUND.discard)
+    return web.json_response({"ok": True})
+
+
+async def api_my(request: web.Request) -> web.Response:
+    """Покупки пользователя для кабинета мини-аппа: выданные ключи и история заказов."""
+    user, _ = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    mine = list_user_orders(user["id"], limit=30)
+    rows = []
+    for o in mine:
+        paid = o["status"] == "paid"
+        delivered = o.get("delivered", []) if paid else []
+        row = {
+            "id": o["id"],
+            "status": o["status"],
+            "total": o["total"],
+            "stars": o.get("stars", 0),
+            "paid_via": o.get("paid_via", ""),
+            "date": int(o.get("paid_at", o["created"])),
+            "items": [{"name": i["name"], "qty": i["qty"]} for i in o.get("items", [])],
+            "access": [plain(p["v"]) for p in delivered if p["t"] == "text"],
+            "creds": [c for p in delivered if p["t"] == "text" for c in p.get("creds", [])],
+            "files": sum(1 for p in delivered if p["t"] == "file"),
+        }
+        if o["status"] == "pending":
+            row["methods"] = [{"key": k, "label": label} for k, label in methods_for(o)]
+        rows.append(row)
+    return web.json_response({"orders": rows})
+
+
+async def api_resend(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    order = own_order(body, user)
+    if not order or order["status"] != "paid" or not order.get("delivered"):
+        return json_error("Выдача по этому заказу не найдена.", 404)
+    await send_parts(STATE["bot"], user["id"], order["delivered"])
+    return web.json_response({"ok": True})
+
+
+async def api_stock(request: web.Request) -> web.Response:
+    return web.json_response(all_available_stocks())
+
+
+async def api_cancel(request: web.Request) -> web.Response:
+    user, body = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    order = own_order(body, user)
+    if not order or order["status"] != "pending":
+        return json_error("Заказ не найден или уже закрыт.", 404)
+    async with order_lock(order["id"]):
+        fresh = get_order(order["id"])
+        if not fresh or fresh["status"] != "pending":
+            return json_error("Заказ уже закрыт.", 409)
+        update_order_status(order["id"], "cancelled")
+    return web.json_response({"ok": True})
+
+
+async def start_api() -> web.AppRunner | None:
+    app = web.Application(middlewares=[cors], client_max_size=64 * 1024)
+    app.add_routes([
+        web.get("/api/health", api_health),
+        web.post("/api/promo", api_promo),
+        web.post("/api/order", api_order),
+        web.post("/api/pay", api_pay),
+        web.post("/api/status", api_status),
+        web.post("/api/cancel", api_cancel),
+        web.get("/api/stock", api_stock),
+        web.post("/api/hook/{secret}/{kind}", api_hook),
+        web.post("/api/my", api_my),
+        web.post("/api/resend", api_resend),
+    ])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", API_PORT).start()
+        logging.info("API мини-аппа слушает 127.0.0.1:%s", API_PORT)
+        return runner
+    except OSError as e:
+        STATE["api_error"] = f"Не удалось запустить API на порту {API_PORT}: {e}"
+        logging.exception("Не удалось запустить API на порту %s (занят?). Оплата в мини-аппе работать не будет", API_PORT)
+        await runner.cleanup()
+        return None
