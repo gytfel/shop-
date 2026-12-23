@@ -49,6 +49,9 @@ PAY_CURRENCY = "RUB"
 PLATEGA_URL = "https://app.platega.io"
 PLATEGA_HEADERS = {"X-MerchantId": PLATEGA_MERCHANT_ID, "X-Secret": PLATEGA_SECRET}
 CRYPTO_HEADERS = {"Crypto-Pay-API-Token": CRYPTOPAY_TOKEN}
+CRYPTO_INVOICE_TTL = 1800   # счёт CryptoBot живёт 30 мин, чтобы не оплатили давно освободившийся остаток
+CRYPTO_REUSE_TTL = 900      # переиспользуем счёт первые 15 мин, оставляя ≥ 15 мин на оплату
+PLATEGA_REUSE_TTL = 600
 HOOK_DELAYS = (0, 4)   # по сигналу проверяем сразу и ещё раз через 4 с: платёжка может обновить статус с задержкой
 
 
@@ -171,7 +174,7 @@ async def crypto_create(order: dict) -> tuple[int, str]:
         "amount": str(order["total"]),
         "description": f"Заказ №{order['id']}",
         "payload": order["id"],
-        "expires_in": ORDER_TTL,
+        "expires_in": CRYPTO_INVOICE_TTL,
     }
     data = await http_json("POST", f"{CRYPTOPAY_API}/createInvoice", json=body, headers=CRYPTO_HEADERS)
     invoice = data["result"]
@@ -189,7 +192,7 @@ async def crypto_paid(invoice_id: int) -> bool:
 
 async def create_payment(order: dict, method: str, buyer) -> str:
     """Ссылка на оплату. Свежий счёт того же способа переиспользуется, чтобы не плодить дубли."""
-    ttl = ORDER_TTL if method == "crypto" else 600
+    ttl = CRYPTO_REUSE_TTL if method == "crypto" else PLATEGA_REUSE_TTL
     for p in reversed(order.get("pay", [])):
         if p["m"] == method and time.time() - p["t"] < ttl:
             return p["url"]

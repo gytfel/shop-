@@ -4,6 +4,7 @@ import html
 import io
 import json
 import logging
+import os
 import sqlite3
 import tempfile
 import time
@@ -49,6 +50,15 @@ def _entry_hash_for_migration(entry) -> str:
     else:
         sig = "key|" + str(entry).strip()
     return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
+
+
+def _secure_file(path: Path) -> None:
+    """Выставляет права 0600 на файл базы и WAL/SHM (на Linux защищает от чтения другими пользователями VPS)."""
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def get_conn() -> sqlite3.Connection:
@@ -170,6 +180,8 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
     _conn = conn
     _migrate_legacy_json(conn)
     _prune_old_expired(conn)
+    for sidecar in (_db_path, _db_path.with_name(_db_path.name + "-wal"), _db_path.with_name(_db_path.name + "-shm")):
+        _secure_file(sidecar)
     return conn
 
 

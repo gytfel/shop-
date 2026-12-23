@@ -12,6 +12,9 @@ from shop.accounts import available_stock
 from shop.state import CATALOG_FILE
 
 CATALOG_TTL = 60.0
+MAX_ORDER_POSITIONS = 25
+MAX_RAW_ORDER_ITEMS = 100
+MAX_ITEM_QTY = 99
 CATALOG_CACHE: dict = {"data": None, "sha": None, "ts": 0.0}
 
 
@@ -83,32 +86,53 @@ async def save_catalog(catalog: dict, sha: str | None, message: str) -> None:
 
 def build_order(data: dict, catalog: dict) -> tuple[str, int, list]:
     """Проверяет заказ и собирает текст. Цены берутся только из каталога."""
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("пустой заказ")
+    if len(raw_items) > MAX_RAW_ORDER_ITEMS:
+        raise ValueError("слишком много позиций в заказе")
+
     products = {p["id"]: p for p in catalog["products"]}
     currency = catalog["currency"]
-    lines, total, items, asked = [], 0, [], {}
+    merged: dict[str, int] = {}
 
-    for item in data["items"]:
-        product = products[item["id"]]
-        qty = int(item["qty"])
-        if not 1 <= qty <= 99:
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise ValueError("некорректная позиция")
+        pid = item["id"]
+        if pid not in products:
+            raise KeyError(pid)
+        raw_qty = item["qty"]
+        if isinstance(raw_qty, bool) or (
+            not isinstance(raw_qty, int) and not (isinstance(raw_qty, str) and raw_qty.isascii() and raw_qty.isdigit())
+        ):
             raise ValueError("недопустимое количество")
-        asked[item["id"]] = asked.get(item["id"], 0) + qty
-        stock = available_stock(item["id"])
-        if stock is not None and asked[item["id"]] > stock:
+        qty = int(raw_qty)
+        if not 1 <= qty <= MAX_ITEM_QTY:
+            raise ValueError("недопустимое количество")
+        total_qty = merged.get(pid, 0) + qty
+        if total_qty > MAX_ITEM_QTY:
+            raise ValueError("недопустимое количество")
+        merged[pid] = total_qty
+        if len(merged) > MAX_ORDER_POSITIONS:
+            raise ValueError("слишком много разных товаров")
+
+    lines, total, items = [], 0, []
+    for pid, qty in merged.items():
+        product = products[pid]
+        stock = available_stock(pid)
+        if stock is not None and qty > stock:
             raise OutOfStock(product["name"])
         cost = product["price"] * qty
         total += cost
         items.append({
-            "id": item["id"],
+            "id": pid,
             "name": product["name"],
             "qty": qty,
             "cost": cost,
             "stars": int(product.get("stars") or 0) * qty,
         })
         lines.append(f"• {html.escape(product['name'])} × {qty} = {cost} {currency}")
-
-    if not lines:
-        raise ValueError("пустой заказ")
 
     text = "\n".join(lines + [f"\n<b>Итого: {total} {currency}</b>"])
     return text, total, items
