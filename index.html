@@ -258,14 +258,6 @@
     -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   }
   .stock-badge.out { color: #fecaca; border-color: rgba(248,113,113,.35); background: rgba(36,10,16,.76); }
-  .fav-btn {
-    position: absolute; top: 8px; right: 8px; z-index: 2; width: 32px; height: 32px; border-radius: 50%;
-    display: grid; place-items: center; font-size: 15px;
-    background: rgba(7,12,22,.72); border: 1px solid rgba(148,179,224,.22);
-    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.12);
-  }
-  .fav-btn.on { background: rgba(37,99,235,.32); border-color: rgba(96,165,250,.55); box-shadow: 0 0 14px rgba(59,130,246,.42); }
   .name { font-weight: 700; padding: 0 6px; letter-spacing: -.01em; }
   .desc { color: var(--hint); font-size: 12.5px; padding: 0 6px; }
   .card .desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -523,7 +515,6 @@ const cart = (() => {                 // id товара -> количество
   } catch (e) {}
   return out;
 })();
-const favs = new Set((() => { try { return JSON.parse(localStorage.getItem("shop_favs") || "[]"); } catch (e) { return []; } })());
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null;
 let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
@@ -579,39 +570,6 @@ function pruneCart() {
   return changed;
 }
 
-function saveFavs() {
-  try { localStorage.setItem("shop_favs", JSON.stringify([...favs])); } catch (e) {}
-}
-
-function toggleFav(id) {
-  const wasFavCategory = category === "__fav__";
-  if (favs.has(id)) favs.delete(id); else favs.add(id);
-  if (wasFavCategory && !favs.size) category = "Все";
-  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
-  saveFavs();
-  const on = favs.has(id);
-  const cardEl = [...$("grid").children].find((n) => n.dataset && n.dataset.pid === id);
-  if (cardEl) {
-    const btn = cardEl.querySelector(".fav-btn");
-    if (btn) { btn.classList.toggle("on", on); btn.textContent = on ? "❤️" : "🤍"; }
-  }
-  if (opened === id) {
-    const btn = $("pPicture").querySelector(".fav-btn");
-    if (btn) { btn.classList.toggle("on", on); btn.textContent = on ? "❤️" : "🤍"; }
-  }
-  renderChips();
-  if (wasFavCategory) renderGrid(false);
-}
-
-function favBtn(id) {
-  return el("button", {
-    className: "fav-btn" + (favs.has(id) ? " on" : ""),
-    textContent: favs.has(id) ? "❤️" : "🤍",
-    title: "В избранное",
-    onclick: (e) => { e.stopPropagation(); toggleFav(id); },
-  });
-}
-
 function syncCardAction(id) {
   const p = catalog.products.find((x) => x.id === id);
   if (!p) return;
@@ -656,7 +614,7 @@ function card(p, i = 0, animate = true) {
     style: animate ? `animation-delay:${Math.min(i, 8) * 35}ms` : "",
     onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); },
   },
-    el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name), stockBadge(p.id), favBtn(p.id)),
+    el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name), stockBadge(p.id)),
     el("div", { className: "name", textContent: p.name }),
     el("div", { className: "desc", textContent: p.description }),
     el("div", { className: "price" }, money(p.price)),
@@ -701,15 +659,14 @@ function renderHero() {
 function renderChips() {
   const chip = (name, icon, on, cls = "", label = null) => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(true); } },
     el("i", {}, isImg(icon) ? picNode(icon, "🛍", name) : icon), label || (name === "Все" ? `Все (${catalog.products.length})` : name));
-  const extra = (favs.size || category === "__fav__") ? [chip("__fav__", "❤️", category === "__fav__", "", `Избранное (${favs.size})`)] : [];
-  $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...extra, ...categories().map((c) => chip(c, iconOf(c), category === c)));
+  $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...categories().map((c) => chip(c, iconOf(c), category === c)));
 }
 
 function renderGrid(animate = false) {
   const q = query;
-  const list = catalog.products.filter((p) => (category === "Все" || (category === "__fav__" ? favs.has(p.id) : p.category === category))
+  const list = catalog.products.filter((p) => (category === "Все" || p.category === category)
     && (!q || `${p.name} ${p.description} ${p.details || ""} ${p.category}`.toLowerCase().includes(q)));
-  $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : (category === "__fav__" ? "Избранное" : category));
+  $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : category);
   $("grid").replaceChildren(...(list.length ? list.map((p, i) => card(p, i, animate))
     : [el("div", { className: "panel", style: "grid-column:1/-1" }, el("h3", { textContent: "Ничего не нашли" }), el("p", { textContent: "Попробуйте другой запрос или категорию." }))]));
 }
@@ -819,7 +776,7 @@ function syncBack() {
 function fillProduct() {
   const p = catalog.products.find((x) => x.id === opened);
   if (!p) { closeProduct(); return; }
-  $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name), favBtn(p.id));
+  $("pPicture").replaceChildren(picNode(p.image, p.emoji || "🛍", p.name));
   $("pName").textContent = p.name;
   const hasStock = catalog.stock && p.id in catalog.stock;
   const st = stockOf(p.id);
@@ -1223,7 +1180,7 @@ function renderCabinet() {
     document.documentElement.style.setProperty("--px", `${sx}%`);
     document.documentElement.style.setProperty("--py", `${sy}%`);
 
-    const btn = e.target.closest(".primary, .chip, .fav-btn, .order .ghost, .back");
+    const btn = e.target.closest(".primary, .chip, .order .ghost, .back");
     const surf = e.target.closest(".card, .hero");
     spawnRipple(e.clientX, e.clientY, Boolean(btn || surf));
 
