@@ -1,0 +1,114 @@
+import base64
+import copy
+import html
+import json
+import logging
+import time
+
+import aiohttp
+
+from config import GITHUB_BRANCH, GITHUB_REPO, GITHUB_TOKEN
+from shop.accounts import available_stock
+from shop.state import CATALOG_FILE
+
+CATALOG_TTL = 60.0
+CATALOG_CACHE: dict = {"data": None, "sha": None, "ts": 0.0}
+
+
+class OutOfStock(Exception):
+    pass
+
+
+async def gh(method: str, path: str, **kwargs) -> dict:
+    headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as session:
+        async with session.request(method, url, **kwargs) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status >= 300:
+                msg = data.get("message", f"GitHub вернул {resp.status}") if isinstance(data, dict) else f"GitHub вернул {resp.status}"
+                raise RuntimeError(msg)
+            return data if isinstance(data, dict) else {}
+
+
+async def read_catalog(force: bool = False) -> tuple[dict, str | None]:
+    """Каталог и sha файла. Кэшируется на 60 с; при force=True всегда читает актуальный sha из GitHub."""
+    if not force and CATALOG_CACHE["data"] is not None and time.time() - CATALOG_CACHE["ts"] < CATALOG_TTL:
+        return copy.deepcopy(CATALOG_CACHE["data"]), CATALOG_CACHE["sha"]
+    if GITHUB_TOKEN:
+        try:
+            data = await gh("GET", "products.json", params={"ref": GITHUB_BRANCH})
+            parsed = json.loads(base64.b64decode(data["content"]))
+            CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": data["sha"], "ts": time.time()})
+            return parsed, data["sha"]
+        except Exception:
+            logging.exception("Не удалось прочитать products.json с GitHub")
+    parsed = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+    if not GITHUB_TOKEN:
+        CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": None, "ts": time.time()})
+    return parsed, None
+
+
+async def put_file(path: str, content: bytes, message: str, sha: str | None = None) -> dict:
+    body = {"message": message, "content": base64.b64encode(content).decode(), "branch": GITHUB_BRANCH}
+    if sha:
+        body["sha"] = sha
+    return await gh("PUT", path, json=body)
+
+
+async def delete_file(path: str, message: str) -> None:
+    if not GITHUB_TOKEN or not path:
+        return
+    try:
+        info = await gh("GET", path, params={"ref": GITHUB_BRANCH})
+    except RuntimeError:
+        return
+    sha = info.get("sha")
+    if sha:
+        await gh("DELETE", path, json={"message": message, "sha": sha, "branch": GITHUB_BRANCH})
+
+
+async def save_catalog(catalog: dict, sha: str | None, message: str) -> None:
+    if not sha:
+        raise RuntimeError("нет доступа к GitHub, проверьте GITHUB_TOKEN и GITHUB_REPO")
+    text = json.dumps(catalog, ensure_ascii=False, indent=2) + "\n"
+    resp = await put_file("products.json", text.encode(), message, sha)
+    new_sha = (resp.get("content") or {}).get("sha") or sha
+    CATALOG_CACHE.update({"data": copy.deepcopy(catalog), "sha": new_sha, "ts": time.time()})
+    try:
+        CATALOG_FILE.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def build_order(data: dict, catalog: dict) -> tuple[str, int, list]:
+    """Проверяет заказ и собирает текст. Цены берутся только из каталога."""
+    products = {p["id"]: p for p in catalog["products"]}
+    currency = catalog["currency"]
+    lines, total, items, asked = [], 0, [], {}
+
+    for item in data["items"]:
+        product = products[item["id"]]
+        qty = int(item["qty"])
+        if not 1 <= qty <= 99:
+            raise ValueError("недопустимое количество")
+        asked[item["id"]] = asked.get(item["id"], 0) + qty
+        stock = available_stock(item["id"])
+        if stock is not None and asked[item["id"]] > stock:
+            raise OutOfStock(product["name"])
+        cost = product["price"] * qty
+        total += cost
+        items.append({
+            "id": item["id"],
+            "name": product["name"],
+            "qty": qty,
+            "cost": cost,
+            "stars": int(product.get("stars") or 0) * qty,
+        })
+        lines.append(f"• {html.escape(product['name'])} × {qty} = {cost} {currency}")
+
+    if not lines:
+        raise ValueError("пустой заказ")
+
+    text = "\n".join(lines + [f"\n<b>Итого: {total} {currency}</b>"])
+    return text, total, items
