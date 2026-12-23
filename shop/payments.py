@@ -5,7 +5,6 @@ import math
 import secrets
 import time
 
-import aiohttp
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message
 
@@ -21,7 +20,7 @@ from config import (
 )
 from shop.accounts import available_stock, build_delivery_parts, send_parts
 from shop.catalog import OutOfStock, build_order, read_catalog
-from shop.state import STATE, alert_admin, check_rate_limit, cleanup_order_locks, order_lock, shop_keyboard
+from shop.state import STATE, alert_admin, check_rate_limit, cleanup_order_locks, get_http_session, order_lock, shop_keyboard
 from shop.storage import (
     ORDER_TTL,
     PAY_SIGN,
@@ -135,12 +134,12 @@ def methods_for(order: dict) -> list[tuple[str, str]]:
 
 
 async def http_json(method: str, url: str, **kwargs) -> dict:
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-        async with session.request(method, url, **kwargs) as resp:
-            data = await resp.json(content_type=None)
-            if resp.status >= 300:
-                raise RuntimeError(f"{url}: {resp.status} {data}")
-            return data
+    session = get_http_session()
+    async with session.request(method, url, **kwargs) as resp:
+        data = await resp.json(content_type=None)
+        if resp.status >= 300:
+            raise RuntimeError(f"{url}: {resp.status} {data}")
+        return data
 
 
 async def platega_create(order: dict, code: int, buyer) -> tuple[str, str]:

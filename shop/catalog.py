@@ -5,11 +5,9 @@ import json
 import logging
 import time
 
-import aiohttp
-
 from config import GITHUB_BRANCH, GITHUB_REPO, GITHUB_TOKEN
 from shop.accounts import available_stock
-from shop.state import CATALOG_FILE
+from shop.state import CATALOG_FILE, get_http_session
 
 CATALOG_TTL = 60.0
 MAX_ORDER_POSITIONS = 25
@@ -25,13 +23,13 @@ class OutOfStock(Exception):
 async def gh(method: str, path: str, **kwargs) -> dict:
     headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
-    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as session:
-        async with session.request(method, url, **kwargs) as resp:
-            data = await resp.json(content_type=None)
-            if resp.status >= 300:
-                msg = data.get("message", f"GitHub вернул {resp.status}") if isinstance(data, dict) else f"GitHub вернул {resp.status}"
-                raise RuntimeError(msg)
-            return data if isinstance(data, dict) else {}
+    session = get_http_session()
+    async with session.request(method, url, headers=headers, **kwargs) as resp:
+        data = await resp.json(content_type=None)
+        if resp.status >= 300:
+            msg = data.get("message", f"GitHub вернул {resp.status}") if isinstance(data, dict) else f"GitHub вернул {resp.status}"
+            raise RuntimeError(msg)
+        return data if isinstance(data, dict) else {}
 
 
 async def read_catalog(force: bool = False) -> tuple[dict, str | None]:

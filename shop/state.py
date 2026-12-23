@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiogram.types import ReplyKeyboardRemove
+import aiohttp
+from aiogram.types import MenuButtonWebApp, ReplyKeyboardRemove, WebAppInfo
 
 from config import ADMIN_ID, WEBAPP_URL
 
@@ -23,6 +24,24 @@ ERROR_COOLDOWN = 900
 PENDING_IMPORTS: dict[str, dict] = {}
 RATE_BUCKETS: dict[tuple[str, object], list[float]] = {}
 _RATE_PRUNE_AT: float = 0.0
+_INDEX_VER_CACHE: dict = {"sig": None, "ver": ""}
+_http_session: aiohttp.ClientSession | None = None
+
+
+def get_http_session() -> aiohttp.ClientSession:
+    """Общая HTTP-сессия (keep-alive пул) для GitHub, Platega и CryptoBot."""
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+    return _http_session
+
+
+async def close_http_session() -> None:
+    global _http_session
+    if _http_session is not None:
+        if not _http_session.closed:
+            await _http_session.close()
+        _http_session = None
 
 
 def check_rate_limit(bucket: str, key, limit: int, window: float, now: float | None = None) -> bool:
@@ -48,16 +67,49 @@ def check_rate_limit(bucket: str, key, limit: int, window: float, now: float | N
     return True
 
 
+def index_version() -> str:
+    """Короткий MD5-хеш index.html с кэшированием по (mtime_ns, size)."""
+    try:
+        st = INDEX_FILE.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig != _INDEX_VER_CACHE["sig"]:
+            ver = hashlib.md5(INDEX_FILE.read_bytes()).hexdigest()[:8]
+            _INDEX_VER_CACHE.update({"sig": sig, "ver": ver})
+        return _INDEX_VER_CACHE["ver"]
+    except Exception:
+        return ""
+
+
 def webapp_menu_url() -> str:
     """Добавляет версию index.html к ссылке Mini App, чтобы Telegram сбрасывал кэш WebView."""
-    try:
-        ver = hashlib.md5(INDEX_FILE.read_bytes()).hexdigest()[:8]
-    except Exception:
+    ver = index_version()
+    if not ver:
         return WEBAPP_URL
     u = urlsplit(WEBAPP_URL)
     path = u.path if (u.path.endswith("/") or u.path.endswith(".html")) else (u.path + "/")
     q = f"{u.query}&v={ver}" if u.query else f"v={ver}"
     return u._replace(path=path, query=q).geturl()
+
+
+async def sync_menu_button(bot, force: bool = False) -> bool:
+    """Обновляет нижнюю кнопку Open, если index.html изменился (без рестарта бота)."""
+    ver = index_version()
+    if not force and (not ver or STATE.get("menu_ver") == ver):
+        return False
+    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Open", web_app=WebAppInfo(url=webapp_menu_url())))
+    STATE["menu_ver"] = ver
+    return True
+
+
+async def menu_watcher(bot) -> None:
+    """Раз в минуту проверяет изменение index.html и обновляет кнопку Open."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if await sync_menu_button(bot):
+                logging.info("Кнопка Open обновлена под новую версию index.html (?v=%s)", STATE.get("menu_ver"))
+        except Exception:
+            logging.exception("Не удалось обновить кнопку Open")
 
 
 def shop_keyboard() -> ReplyKeyboardRemove:

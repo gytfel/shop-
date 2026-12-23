@@ -4,13 +4,13 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonWebApp, WebAppInfo
+from aiogram.types import BotCommand, BotCommandScopeChat
 
 from config import ADMIN_ID, BOT_TOKEN, GITHUB_TOKEN, WEBAPP_URL
 from shop.api import start_api
 from shop.handlers import admin_router, common_router, user_router
 from shop.payments import CRYPTO_ON, PLATEGA_ON, WEBHOOK_ON, payment_watcher
-from shop.state import STATE, alert_admin, webapp_menu_url
+from shop.state import STATE, alert_admin, close_http_session, menu_watcher, sync_menu_button
 from shop.storage import backup_watcher, close_db, init_db, stars_enabled
 
 dp = Dispatcher()
@@ -74,21 +74,24 @@ async def main() -> None:
             await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except Exception:
             logging.exception("Не удалось задать команды админа. Напишите боту /start и перезапустите его")
-    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Open", web_app=WebAppInfo(url=webapp_menu_url())))
+    await sync_menu_button(bot, force=True)
 
     api_runner = await start_api()
     if STATE.get("api_error"):
         await alert_admin("api_port", STATE["api_error"])
     watcher = asyncio.create_task(payment_watcher(bot))
     backup_task = asyncio.create_task(backup_watcher(bot))
+    menu_task = asyncio.create_task(menu_watcher(bot))
     dp.include_routers(common_router, admin_router, user_router)  # порядок важен: fallback в user обрабатывается последним
     try:
         await dp.start_polling(bot)
     finally:
         watcher.cancel()
         backup_task.cancel()
+        menu_task.cancel()
         if api_runner is not None:
             await api_runner.cleanup()
+        await close_http_session()
         close_db()
 
 
