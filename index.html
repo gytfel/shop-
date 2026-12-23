@@ -201,6 +201,7 @@
     animation: cardIn .42s cubic-bezier(.22,1,.36,1) backwards;
     will-change: transform;
   }
+  .card.no-anim { animation: none; }
   .card::before {
     content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 3;
     background: radial-gradient(circle 130px at var(--mx, 50%) var(--my, 15%), rgba(96,165,250,.22), transparent 68%);
@@ -477,7 +478,20 @@ if (tg) {
 }
 
 const $ = (id) => document.getElementById(id);
-const cart = {};                 // id товара -> количество
+const cart = (() => {                 // id товара -> количество (сохраняется в localStorage)
+  const out = {};
+  try {
+    const raw = JSON.parse(localStorage.getItem("shop_cart") || "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [id, qty] of Object.entries(raw)) {
+        if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
+        const n = Number(qty);
+        if (Number.isInteger(n) && n >= 1 && n <= 99) out[id] = n;
+      }
+    }
+  } catch (e) {}
+  return out;
+})();
 const favs = new Set((() => { try { return JSON.parse(localStorage.getItem("shop_favs") || "[]"); } catch (e) { return []; } })());
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null;
@@ -499,9 +513,39 @@ const isImg = (v) => typeof v === "string" && (/^(https?:\/\/|images\/|\/)/i.tes
 
 function picNode(src, fallback, alt) {
   if (!src) return document.createTextNode(fallback || "🛍");
-  const img = el("img", { src, alt: alt || "" });
+  const img = el("img", { src, alt: alt || "", loading: "lazy", decoding: "async" });
   img.onerror = () => img.replaceWith(document.createTextNode(fallback || "🛍"));
   return img;
+}
+
+function saveCart() {
+  try {
+    if (Object.keys(cart).length) localStorage.setItem("shop_cart", JSON.stringify(cart));
+    else localStorage.removeItem("shop_cart");
+  } catch (e) {}
+}
+
+function pruneCart() {
+  if (!catalog || !Array.isArray(catalog.products)) return false;
+  const known = new Set(catalog.products.map((p) => p.id));
+  let changed = false;
+  for (const id of Object.keys(cart)) {
+    if (!known.has(id)) {
+      delete cart[id];
+      changed = true;
+      continue;
+    }
+    const max = stockOf(id);
+    if (max <= 0) {
+      delete cart[id];
+      changed = true;
+    } else if (cart[id] > max) {
+      cart[id] = max;
+      changed = true;
+    }
+  }
+  if (changed) saveCart();
+  return changed;
 }
 
 function saveFavs() {
@@ -509,11 +553,23 @@ function saveFavs() {
 }
 
 function toggleFav(id) {
+  const wasFavCategory = category === "__fav__";
   if (favs.has(id)) favs.delete(id); else favs.add(id);
-  if (category === "__fav__" && !favs.size) category = "Все";
+  if (wasFavCategory && !favs.size) category = "Все";
   if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
   saveFavs();
-  render();
+  const on = favs.has(id);
+  const cardEl = [...$("grid").children].find((n) => n.dataset && n.dataset.pid === id);
+  if (cardEl) {
+    const btn = cardEl.querySelector(".fav-btn");
+    if (btn) { btn.classList.toggle("on", on); btn.textContent = on ? "❤️" : "🤍"; }
+  }
+  if (opened === id) {
+    const btn = $("pPicture").querySelector(".fav-btn");
+    if (btn) { btn.classList.toggle("on", on); btn.textContent = on ? "❤️" : "🤍"; }
+  }
+  renderChips();
+  if (wasFavCategory) renderGrid(false);
 }
 
 function favBtn(id) {
@@ -525,14 +581,23 @@ function favBtn(id) {
   });
 }
 
+function syncCardAction(id) {
+  const p = catalog.products.find((x) => x.id === id);
+  if (!p) return;
+  const cardEl = [...$("grid").children].find((n) => n.dataset && n.dataset.pid === id);
+  if (cardEl && cardEl.lastElementChild) cardEl.lastElementChild.replaceWith(action(p));
+}
+
 function change(id, delta) {
   cart[id] = Math.min(stockOf(id), Math.max(0, (cart[id] || 0) + delta));
   if (!cart[id]) delete cart[id];
+  saveCart();
   if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
   const bar = $("openCart"); bar.classList.remove("pop"); void bar.offsetWidth; bar.classList.add("pop");
   if (!count()) clearPromo();
   else if (appliedPromo) applyPromoCode(appliedPromo.code, true);
-  render();
+  syncCardAction(id);
+  updateCartUI();
 }
 
 function stepper(id) {
@@ -554,16 +619,20 @@ const stockBadge = (id) => {
   return el("span", { className: "stock-badge" + (st === 0 ? " out" : ""), textContent: st > 0 ? `${st} шт.` : "Нет" });
 };
 
-const card = (p, i = 0) => el("article", {
-  className: "card",
-  style: `animation-delay:${Math.min(i, 8) * 35}ms`,
-  onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); },
-},
-  el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name), stockBadge(p.id), favBtn(p.id)),
-  el("div", { className: "name", textContent: p.name }),
-  el("div", { className: "desc", textContent: p.description }),
-  el("div", { className: "price" }, money(p.price)),
-  action(p));
+function card(p, i = 0, animate = true) {
+  const node = el("article", {
+    className: animate ? "card" : "card no-anim",
+    style: animate ? `animation-delay:${Math.min(i, 8) * 35}ms` : "",
+    onclick: (e) => { if (!e.target.closest("button")) showProduct(p.id); },
+  },
+    el("div", { className: "pic" }, picNode(p.image, p.emoji || "🛍", p.name), stockBadge(p.id), favBtn(p.id)),
+    el("div", { className: "name", textContent: p.name }),
+    el("div", { className: "desc", textContent: p.description }),
+    el("div", { className: "price" }, money(p.price)),
+    action(p));
+  node.dataset.pid = p.id;
+  return node;
+}
 
 function renderHero() {
   const b = catalog.banner || {};
@@ -584,7 +653,7 @@ function renderHero() {
     el("h1", {}, title, from),
     el("p", { textContent: text }),
     el("button", { className: "primary go", textContent: b.button || "Выбрать →", onclick: () => {
-      if (b.title) { category = b.category || "Все"; renderChips(); renderGrid(); $("grid").scrollIntoView({ behavior: "smooth" }); }
+      if (b.title) { category = b.category || "Все"; renderChips(); renderGrid(true); $("grid").scrollIntoView({ behavior: "smooth" }); }
       else if (best) showProduct(best.id);
     } }),
     el("div", { className: "feat" }, ...cats.map((name, i) => {
@@ -592,30 +661,29 @@ function renderHero() {
       const active = b.title ? category === name : i === feat;
       return el("button", { className: active ? "on" : "", onclick: () => {
         feat = i;
-        if (b.title) { category = name; renderHero(); renderChips(); renderGrid(); $("grid").scrollIntoView({ behavior: "smooth" }); }
+        if (b.title) { category = name; renderHero(); renderChips(); renderGrid(true); $("grid").scrollIntoView({ behavior: "smooth" }); }
         else renderHero();
       } }, el("b", { textContent: name }), el("small", { textContent: `от ${money(min)}` }));
     })));
 }
 
 function renderChips() {
-  const chip = (name, icon, on, cls = "", label = null) => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(); } },
+  const chip = (name, icon, on, cls = "", label = null) => el("button", { className: "chip" + (on ? " on" : "") + cls, onclick: () => { category = name; renderHero(); renderChips(); renderGrid(true); } },
     el("i", {}, isImg(icon) ? picNode(icon, "🛍", name) : icon), label || (name === "Все" ? `Все (${catalog.products.length})` : name));
   const extra = (favs.size || category === "__fav__") ? [chip("__fav__", "❤️", category === "__fav__", "", `Избранное (${favs.size})`)] : [];
   $("chips").replaceChildren(chip("Все", "Все", category === "Все", " chip-all"), ...extra, ...categories().map((c) => chip(c, iconOf(c), category === c)));
 }
 
-function renderGrid() {
+function renderGrid(animate = false) {
   const q = query;
   const list = catalog.products.filter((p) => (category === "Все" || (category === "__fav__" ? favs.has(p.id) : p.category === category))
     && (!q || `${p.name} ${p.description} ${p.details || ""} ${p.category}`.toLowerCase().includes(q)));
   $("secTitle").textContent = q ? "Результаты поиска" : (category === "Все" ? "Топ товаров" : (category === "__fav__" ? "Избранное" : category));
-  $("grid").replaceChildren(...(list.length ? list.map(card)
+  $("grid").replaceChildren(...(list.length ? list.map((p, i) => card(p, i, animate))
     : [el("div", { className: "panel", style: "grid-column:1/-1" }, el("h3", { textContent: "Ничего не нашли" }), el("p", { textContent: "Попробуйте другой запрос или категорию." }))]));
 }
 
-function render() {
-  renderHero(); renderChips(); renderGrid();
+function updateCartUI() {
   $("openCart").hidden = tab !== "shop" || !count();
   $("openCart").textContent = `Корзина: ${count()} шт. · ${money(total())}`;
   $("items").replaceChildren(...catalog.products.filter((p) => cart[p.id]).map((p) =>
@@ -627,6 +695,11 @@ function render() {
   $("total").textContent = appliedPromo ? `Итого со скидкой: ${money(sum)}` : `Итого: ${money(sum)}`;
   if (opened) fillProduct();
   if (!count()) showCart(false);
+}
+
+function render(animate = false) {
+  renderHero(); renderChips(); renderGrid(animate);
+  updateCartUI();
 }
 
 /* ---------- вкладки ---------- */
@@ -641,7 +714,7 @@ function setTab(t) {
   if (t === "cabinet") loadCabinet();
 }
 document.querySelectorAll("#tabs button").forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
-$("q").oninput = (e) => { query = e.target.value.trim().toLowerCase(); renderGrid(); };
+$("q").oninput = (e) => { query = e.target.value.trim().toLowerCase(); renderGrid(false); };
 
 /* ---------- страница товара ---------- */
 function syncBack() {
@@ -711,7 +784,7 @@ function clearPromo() {
 
 async function applyPromoCode(raw, silent = false) {
   const code = (raw || "").trim().toUpperCase();
-  if (!code) { clearPromo(); render(); return; }
+  if (!code) { clearPromo(); updateCartUI(); return; }
   $("promoBtn").disabled = true;
   try {
     const r = await api("/api/promo", { code, items: Object.entries(cart).map(([id, qty]) => ({ id, qty })) });
@@ -721,7 +794,7 @@ async function applyPromoCode(raw, silent = false) {
     $("promoBtn").textContent = "Убрать";
     $("promoMsg").className = "";
     $("promoMsg").textContent = `Промокод ${r.code} (${r.label}): скидка ${money(r.discount)}`;
-    render();
+    updateCartUI();
   } catch (e) {
     appliedPromo = null;
     $("promoInput").disabled = false;
@@ -732,14 +805,14 @@ async function applyPromoCode(raw, silent = false) {
     } else {
       $("promoMsg").textContent = "";
     }
-    render();
+    updateCartUI();
   } finally {
     $("promoBtn").disabled = false;
   }
 }
 
 $("promoBtn").onclick = () => {
-  if (appliedPromo) { clearPromo(); render(); }
+  if (appliedPromo) { clearPromo(); updateCartUI(); }
   else applyPromoCode($("promoInput").value);
 };
 
@@ -760,7 +833,14 @@ async function checkoutApi() {
 function refreshStock() {
   if (!catalog || !catalog.api_url) return;
   fetch(catalog.api_url.replace(/\/$/, "") + "/api/stock").then((r) => r.json())
-    .then((stock) => { catalog.stock = stock; render(); }).catch(() => {});
+    .then((stock) => {
+      catalog.stock = stock;
+      if (pruneCart()) {
+        if (!count()) clearPromo();
+        else if (appliedPromo) applyPromoCode(appliedPromo.code, true);
+      }
+      render(false);
+    }).catch(() => {});
 }
 
 async function cancelOrder(id) {
@@ -818,8 +898,9 @@ async function checkPaid() {
     if (r.status === "paid") {
       clearInterval(payTimer);
       Object.keys(cart).forEach((id) => delete cart[id]);
+      saveCart();
       clearPromo();
-      render();
+      render(false);
       refreshStock();
       $("payMethods").replaceChildren(el("button", { className: "primary method", textContent: "Мои покупки →", onclick: () => { closePay(); setTab("cabinet"); } }));
       $("payTotal").textContent = "";
@@ -1093,7 +1174,8 @@ fetch("products.json", { cache: "no-store" })
     catalog = data;
     viaMenu = !data.api_url;   // есть адрес API: заказ и оплата идут внутри магазина
     document.title = data.shop_name;
-    render();
+    pruneCart();
+    render(true);
     refreshStock();
   })
   .catch(() => { $("hero").textContent = "Не удалось загрузить каталог"; });
