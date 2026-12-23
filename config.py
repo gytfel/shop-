@@ -49,3 +49,10 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 STARS_ON = os.getenv("STARS_ON", "1").lower() not in ("0", "false", "no", "off")
 # Сколько рублей в 1 Star при автоматическом пересчёте суммы заказа (можно менять командой /starsrate).
 STARS_RUB_RATE = float(os.getenv("STARS_RUB_RATE", "2.0"))
+
+# Порог предупреждения админу о малом остатке ключей/аккаунтов (0 = отключить; можно менять через /lowstock).
+LOW_STOCK_THRESHOLD = max(0, int(os.getenv("LOW_STOCK_THRESHOLD", "3")))
+
+# Через сколько минут напоминать покупателю о неоплаченном заказе (0 = отключить; можно менять через /remind).
+REMIND_AFTER_MIN = max(0, int(os.getenv("REMIND_AFTER_MIN", "12")))
+
