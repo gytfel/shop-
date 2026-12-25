@@ -15,7 +15,7 @@ from aiogram import Bot
 from aiogram.types import BufferedInputFile
 
 from config import ADMIN_ID, DATA_DIR, LOW_STOCK_THRESHOLD, REMIND_AFTER_MIN, STARS_ON, STARS_RUB_RATE
-from shop.state import CATALOG_FILE
+from shop.state import CATALOG_FILE, plain
 
 ORDER_TTL = 24 * 3600      # неоплаченный заказ закрывается через сутки
 RESERVE_TTL = 15 * 60      # мягкий резерв ключей на время оформления оплаты (15 мин)
@@ -171,11 +171,43 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             product_id TEXT NOT NULL,
             entry_hash TEXT NOT NULL,
             issued_at REAL NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '',
+            order_id TEXT NOT NULL DEFAULT '',
+            buyer_id INTEGER,
+            buyer_label TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (product_id, entry_hash)
         );
+
+        CREATE TABLE IF NOT EXISTS mail_base (
+            sheet TEXT NOT NULL,
+            email_key TEXT NOT NULL,
+            row_num INTEGER NOT NULL DEFAULT 0,
+            email TEXT NOT NULL,
+            mail_password TEXT NOT NULL DEFAULT '',
+            service_password TEXT NOT NULL DEFAULT '',
+            plan TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            date_info TEXT NOT NULL DEFAULT '',
+            buyer TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            product_id TEXT NOT NULL DEFAULT '',
+            entry_hash TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (sheet, email_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_base_pid_hash ON mail_base(product_id, entry_hash);
         """
     )
-    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '1')")
+    issued_cols = {r["name"] for r in conn.execute("PRAGMA table_info(delivery_issued)").fetchall()}
+    for col_name, col_def in (
+        ("payload_json", "TEXT NOT NULL DEFAULT ''"),
+        ("order_id", "TEXT NOT NULL DEFAULT ''"),
+        ("buyer_id", "INTEGER"),
+        ("buyer_label", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in issued_cols:
+            conn.execute(f"ALTER TABLE delivery_issued ADD COLUMN {col_name} {col_def}")
+    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '2')")
     conn.commit()
     _conn = conn
     _migrate_legacy_json(conn)
@@ -376,6 +408,37 @@ def low_stock_threshold() -> int:
 
 def remind_after_minutes() -> int:
     return max(0, int(get_setting("remind_after_min", REMIND_AFTER_MIN)))
+
+
+def get_sheet_map() -> dict[str, str]:
+    raw = get_setting("sheet_map", {})
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if k and v}
+
+
+def set_sheet_map(sheet: str, pid: str | None) -> dict[str, str]:
+    cur = get_sheet_map()
+    if pid:
+        cur[sheet] = pid
+    else:
+        cur.pop(sheet, None)
+    set_setting("sheet_map", cur)
+    return cur
+
+
+SOLD_STATUS_WORDS = (
+    "продан", "продана", "продано", "sold",
+    "занят", "занята", "использован", "использована",
+    "бан", "забанен", "banned", "недоступен", "отмена", "возврат",
+)
+
+
+def is_sold_status(val: str) -> bool:
+    s = (val or "").strip().lower()
+    if not s:
+        return False
+    return any(w in s for w in SOLD_STATUS_WORDS)
 
 
 # ---------- пользователи ----------
@@ -772,6 +835,182 @@ def existing_hashes(pid: str) -> set[str]:
     return a | b
 
 
+def existing_queued_hashes(pid: str) -> set[str]:
+    conn = get_conn()
+    return {r["entry_hash"] for r in conn.execute("SELECT entry_hash FROM delivery_items WHERE product_id = ?", (pid,)).fetchall()}
+
+
+# ---------- база почт и ИИ-аккаунтов (.ods) ----------
+
+def _row_to_mail_base(r: sqlite3.Row) -> dict:
+    return {
+        "sheet": r["sheet"],
+        "email_key": r["email_key"],
+        "row_num": int(r["row_num"] or 0),
+        "email": r["email"],
+        "mail_password": r["mail_password"] or "",
+        "service_password": r["service_password"] or "",
+        "plan": r["plan"] or "",
+        "status": r["status"] or "",
+        "date_info": r["date_info"] or "",
+        "buyer": r["buyer"] or "",
+        "note": r["note"] or "",
+        "product_id": r["product_id"] or "",
+        "entry_hash": r["entry_hash"] or "",
+        "updated_at": float(r["updated_at"] or 0),
+    }
+
+
+def upsert_mail_base_rows(sheet: str, rows: list[dict]) -> dict[str, int]:
+    """Сохраняет строки листа в mail_base, не затирая уже проданные аккаунты."""
+    conn = get_conn()
+    now = time.time()
+    stats = {"total": 0, "added": 0, "updated": 0, "kept_sold": 0}
+    with conn:
+        for row in rows:
+            email = str(row.get("email") or "").strip()
+            if not email:
+                continue
+            ekey = email.lower()
+            stats["total"] += 1
+            existing = conn.execute(
+                "SELECT * FROM mail_base WHERE sheet = ? AND email_key = ?",
+                (sheet, ekey),
+            ).fetchone()
+            row_num = int(row.get("row_num") or 0)
+            mail_pw = str(row.get("mail_password") or "")
+            svc_pw = str(row.get("service_password") or "")
+            plan = str(row.get("plan") or "")
+            status = str(row.get("status") or "").strip()
+            date_info = str(row.get("date_info") or "").strip()
+            buyer = str(row.get("buyer") or "").strip()
+            note = str(row.get("note") or "").strip()
+
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO mail_base("
+                    "sheet, email_key, row_num, email, mail_password, service_password, plan, "
+                    "status, date_info, buyer, note, product_id, entry_hash, updated_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)",
+                    (sheet, ekey, row_num, email, mail_pw, svc_pw, plan, status, date_info, buyer, note, now),
+                )
+                stats["added"] += 1
+                continue
+
+            if is_sold_status(existing["status"]):
+                stats["kept_sold"] += 1
+                continue
+
+            final_num = row_num if row_num > 0 else int(existing["row_num"] or 0)
+            final_status = status if status else ""
+            final_plan = plan if plan else (existing["plan"] or "")
+            final_date = date_info if date_info else (existing["date_info"] or "")
+            final_buyer = buyer if buyer else (existing["buyer"] or "")
+            final_note = note if note else (existing["note"] or "")
+            final_mpw = mail_pw if mail_pw else (existing["mail_password"] or "")
+            final_spw = svc_pw if svc_pw else (existing["service_password"] or "")
+            changed = (
+                final_num != int(existing["row_num"] or 0)
+                or final_mpw != (existing["mail_password"] or "")
+                or final_spw != (existing["service_password"] or "")
+                or final_plan != (existing["plan"] or "")
+                or final_status != (existing["status"] or "")
+                or final_date != (existing["date_info"] or "")
+                or final_buyer != (existing["buyer"] or "")
+                or final_note != (existing["note"] or "")
+            )
+            if changed:
+                conn.execute(
+                    "UPDATE mail_base SET row_num=?, email=?, mail_password=?, service_password=?, "
+                    "plan=?, status=?, date_info=?, buyer=?, note=?, updated_at=? "
+                    "WHERE sheet=? AND email_key=?",
+                    (
+                        final_num, email, final_mpw, final_spw, final_plan,
+                        final_status, final_date, final_buyer, final_note, now,
+                        sheet, ekey,
+                    ),
+                )
+                stats["updated"] += 1
+    return stats
+
+
+def list_mail_base(sheet: str | None = None) -> dict[str, list[dict]]:
+    conn = get_conn()
+    if sheet is not None:
+        rows = conn.execute(
+            "SELECT * FROM mail_base WHERE sheet = ? ORDER BY (row_num = 0), row_num ASC, email_key ASC",
+            (sheet,),
+        ).fetchall()
+        return {sheet: [_row_to_mail_base(r) for r in rows]}
+    rows = conn.execute(
+        "SELECT * FROM mail_base ORDER BY sheet ASC, (row_num = 0), row_num ASC, email_key ASC"
+    ).fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["sheet"], []).append(_row_to_mail_base(r))
+    return out
+
+
+def mail_base_count() -> int:
+    row = get_conn().execute("SELECT COUNT(*) AS cnt FROM mail_base").fetchone()
+    return int(row["cnt"] or 0)
+
+
+def mark_mail_base_synced(sheet: str, pid: str, links: list[tuple[str, str]]) -> None:
+    """Привязывает строки листа mail_base к (product_id, entry_hash); статус «в наличии» считается динамически по складу."""
+    if not links:
+        return
+    conn = get_conn()
+    now = time.time()
+    with conn:
+        for email_key, entry_hash in links:
+            ekey = email_key.lower()
+            cur = conn.execute(
+                "SELECT status FROM mail_base WHERE sheet = ? AND email_key = ?",
+                (sheet, ekey),
+            ).fetchone()
+            if cur is None or is_sold_status(cur["status"]):
+                continue
+            conn.execute(
+                "UPDATE mail_base SET product_id = ?, entry_hash = ?, updated_at = ? "
+                "WHERE sheet = ? AND email_key = ?",
+                (pid, entry_hash, now, sheet, ekey),
+            )
+
+
+def _mark_mail_base_sold_in_tx(
+    conn: sqlite3.Connection,
+    pid: str,
+    entry_hash: str,
+    payload,
+    order_id: str,
+    buyer_label: str,
+    now: float,
+) -> None:
+    dt_full = time.strftime("%d.%m.%Y %H:%M", time.localtime(now))
+    dt_short = time.strftime("%d.%m.%Y", time.localtime(now))
+    buyer_text = f"{buyer_label} · №{order_id}" if buyer_label else f"Заказ №{order_id}"
+    rows = conn.execute(
+        "SELECT sheet, email_key, date_info, status FROM mail_base WHERE product_id = ? AND entry_hash = ?",
+        (pid, entry_hash),
+    ).fetchall()
+    if not rows and isinstance(payload, dict) and payload.get("login"):
+        ekey = str(payload["login"]).strip().lower()
+        rows = conn.execute(
+            "SELECT sheet, email_key, date_info, status FROM mail_base "
+            "WHERE product_id = ? AND email_key = ?",
+            (pid, ekey),
+        ).fetchall()
+    for r in rows:
+        old_date = (r["date_info"] or "").strip()
+        new_date = dt_full if not old_date else (old_date if "продано" in old_date.lower() else f"{old_date} · продано {dt_short}")
+        conn.execute(
+            "UPDATE mail_base SET status = 'продан', date_info = ?, buyer = ?, updated_at = ? "
+            "WHERE sheet = ? AND email_key = ?",
+            (new_date, buyer_text, now, r["sheet"], r["email_key"]),
+        )
+
+
 def list_delivery_items(pid: str, limit: int | None = None) -> list:
     conn = get_conn()
     if limit is not None:
@@ -871,10 +1110,21 @@ def commit_paid_order(order: dict, method: str, build_parts_fn) -> tuple[bool, l
             if irows:
                 ids = [(int(r["id"]),) for r in irows]
                 conn.executemany("DELETE FROM delivery_items WHERE id = ?", ids)
+                buyer_label = " ".join(plain(order.get("who", "")).split())[:100]
+                buyer_id = int(order["user_id"]) if order.get("user_id") is not None else None
                 conn.executemany(
-                    "INSERT OR IGNORE INTO delivery_issued(product_id, entry_hash, issued_at) VALUES(?, ?, ?)",
-                    [(pid, r["entry_hash"], now) for r in irows],
+                    "INSERT OR IGNORE INTO delivery_issued("
+                    "product_id, entry_hash, issued_at, payload_json, order_id, buyer_id, buyer_label"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (pid, r["entry_hash"], now, r["payload_json"], str(order["id"]), buyer_id, buyer_label)
+                        for r in irows
+                    ],
                 )
+                for r in irows:
+                    _mark_mail_base_sold_in_tx(
+                        conn, pid, r["entry_hash"], json.loads(r["payload_json"]), str(order["id"]), buyer_label, now
+                    )
             return cfg, [json.loads(r["payload_json"]) for r in irows]
 
         parts, manual = build_parts_fn(order, pop_items_in_tx)
@@ -948,7 +1198,7 @@ def stats_text(now: float | None = None) -> str:
 
 def has_backup_data() -> bool:
     conn = get_conn()
-    for tbl in ("orders", "delivery_products", "delivery_items", "users", "promos"):
+    for tbl in ("orders", "delivery_products", "delivery_items", "users", "promos", "mail_base"):
         if conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone():
             return True
     return False
