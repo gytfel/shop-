@@ -31,6 +31,7 @@ MAX_XLSX_UNZIP = 20 * 1024 * 1024
 MAX_ODS_CELLS = 100_000
 MAX_RESERVE_WINDOW = 60 * 60   # мягкий резерв нельзя бесконечно продлевать дальше 1 ч от создания заказа
 ACCOUNT_DELIMS = ("\t", ";", "|", ":")
+_EMAIL_RE = re.compile(r"^[^@\s:;|]+@[^@\s:;|]+\.[A-Za-z0-9-]+$")
 MAIL_BASE_MAIN = "Почты"
 MAIL_BASE_SERVICES = ("Claude", "Gemini", "ChatGPT")
 MAIL_BASE_SHEETS = (MAIL_BASE_MAIN, *MAIL_BASE_SERVICES)
@@ -391,6 +392,163 @@ def _match_mail_base_col(col: str, is_main: bool) -> str | None:
     if c in ("заметка", "примечание", "комментарий", "note"):
         return "note"
     return None
+
+
+def _match_simple_mail_col(col: str) -> str | None:
+    c = _norm_col(col)
+    if c in ("№", "no", "num", "#", "номер", "n"):
+        return "num"
+    if c in ("почта", "email", "e mail", "mail", "почта email"):
+        return "email"
+    if c in ("пароль", "пароль почты", "пароль от почты", "пасс", "pass", "password", "pwd", "psw", "mail password", "email password"):
+        return "mail_password"
+    if c in ("статус", "status"):
+        return "status"
+    if c in ("покупатель дата", "покупатель", "buyer"):
+        return "buyer"
+    if c in ("заметка", "примечание", "комментарий", "note"):
+        return "note"
+    return None
+
+
+def extract_simple_mail_rows(rows: list[list[str]]) -> list[dict] | None:
+    """Распознаёт простой список почт с заголовками (например: № | Почта | Пароль), без колонки «Товар»."""
+    if len(rows) < 2:
+        return None
+    hdr = rows[0]
+    col_map: dict[str, int] = {}
+    for i, h in enumerate(hdr):
+        if not (h or "").strip():
+            continue
+        if _match_header_role(h) == "product":
+            return None
+        role = _match_simple_mail_col(h)
+        if role is None:
+            return None
+        if role not in col_map:
+            col_map[role] = i
+    if "email" not in col_map:
+        return None
+
+    def cell(row: list[str], key: str) -> str:
+        idx = col_map.get(key)
+        return row[idx].strip() if (idx is not None and idx < len(row)) else ""
+
+    out: list[dict] = []
+    checked = 0
+    valid = 0
+    for idx, row in enumerate(rows[1:], 1):
+        email = cell(row, "email")
+        if not email:
+            continue
+        checked += 1
+        if _EMAIL_RE.match(email):
+            valid += 1
+        raw_num = cell(row, "num")
+        try:
+            row_num = int(float(raw_num)) if raw_num else idx
+        except ValueError:
+            row_num = idx
+        out.append({
+            "row_num": row_num,
+            "email": email,
+            "mail_password": cell(row, "mail_password"),
+            "service_password": "",
+            "plan": "",
+            "status": cell(row, "status"),
+            "date_info": "",
+            "buyer": cell(row, "buyer"),
+            "note": cell(row, "note"),
+        })
+    if checked == 0 or valid / checked < 0.8:
+        return None
+    return out
+
+
+def extract_simple_mail_rows_from_sheets(sheets: list[tuple[str, list[list[str]]]]) -> list[dict] | None:
+    """Извлекает почты из одного или нескольких листов простого файла (.ods/.xlsx)."""
+    combined: list[dict] = []
+    for sname, rows in sheets:
+        if sname.strip().lower() == "товары (справка)":
+            continue
+        part = extract_simple_mail_rows(rows)
+        if not part:
+            return None
+        combined.extend(part)
+    return combined or None
+
+
+def extract_headerless_mail_rows(rows: list[list[str]]) -> list[dict] | None:
+    """Распознаёт список email или email:password без заголовков (для кнопки «В базу почт»)."""
+    out: list[dict] = []
+    total = 0
+    for row in rows:
+        vals = [c.strip() for c in row]
+        while vals and not vals[-1]:
+            vals.pop()
+        if not vals:
+            continue
+        total += 1
+        email, mail_pw, row_num = "", "", 0
+        if len(vals) == 1:
+            s = vals[0]
+            if _EMAIL_RE.match(s):
+                email = s
+            else:
+                for sep in ACCOUNT_DELIMS:
+                    if sep not in s:
+                        continue
+                    left, right = s.split(sep, 1)
+                    if _EMAIL_RE.match(left.strip()):
+                        email, mail_pw = left.strip(), right.strip()
+                        break
+        elif len(vals) == 2 and _EMAIL_RE.match(vals[0]):
+            email, mail_pw = vals[0], vals[1]
+        elif len(vals) == 3 and vals[0].isdigit() and _EMAIL_RE.match(vals[1]):
+            row_num, email, mail_pw = int(vals[0]), vals[1], vals[2]
+        elif len(vals) == 3 and _EMAIL_RE.match(vals[0]) and not vals[2]:
+            email, mail_pw = vals[0], vals[1]
+        if email:
+            out.append({
+                "row_num": row_num,
+                "email": email,
+                "mail_password": mail_pw,
+                "service_password": "",
+                "plan": "",
+                "status": "",
+                "date_info": "",
+                "buyer": "",
+                "note": "",
+            })
+    if total == 0 or not out or len(out) / total < 0.8:
+        return None
+    return out
+
+
+def extract_headerless_mail_rows_from_sheets(sheets: list[tuple[str, list[list[str]]]]) -> list[dict] | None:
+    combined: list[dict] = []
+    for sname, rows in sheets:
+        if sname.strip().lower() == "товары (справка)":
+            continue
+        part = extract_headerless_mail_rows(rows)
+        if not part:
+            return None
+        combined.extend(part)
+    return combined or None
+
+
+def extract_headerless_mail_rows_from_text(raw: bytes) -> list[dict] | None:
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        return None
+    rows = [[ln] for ln in text.splitlines() if ln.strip()]
+    return extract_headerless_mail_rows(rows)
 
 
 def parse_mail_base_sheets(sheets: list[tuple[str, list[list[str]]]]) -> dict[str, list[dict]]:
