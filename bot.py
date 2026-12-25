@@ -47,6 +47,7 @@ async def main() -> None:
         BotCommand(command="order", description="Подробности заказа"),
         BotCommand(command="stats", description="Статистика"),
         BotCommand(command="accounts", description="Аккаунты и загрузка таблиц"),
+        BotCommand(command="base", description="База почт и выгрузка .ods"),
         BotCommand(command="template", description="Скачать шаблон Excel"),
         BotCommand(command="delivery", description="Что выдаётся после оплаты"),
         BotCommand(command="keys", description="Добавить ключи"),
