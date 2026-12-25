@@ -2,12 +2,15 @@ import csv
 import hashlib
 import html
 import io
+import json
 import logging
 import re
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape, quoteattr
 
 from aiogram import Bot
 
@@ -18,14 +21,20 @@ from shop.storage import (
     active_reserved_counts,
     all_raw_stocks,
     insert_delivery_items,
+    is_sold_status,
     set_order_reserved_until,
     stock_count,
 )
 
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_XLSX_UNZIP = 20 * 1024 * 1024
+MAX_ODS_CELLS = 100_000
 MAX_RESERVE_WINDOW = 60 * 60   # мягкий резерв нельзя бесконечно продлевать дальше 1 ч от создания заказа
 ACCOUNT_DELIMS = ("\t", ";", "|", ":")
+MAIL_BASE_MAIN = "Почты"
+MAIL_BASE_SERVICES = ("Claude", "Gemini", "ChatGPT")
+MAIL_BASE_SHEETS = (MAIL_BASE_MAIN, *MAIL_BASE_SERVICES)
+MAIL_BASE_SHEET_CANON = {s.lower(): s for s in MAIL_BASE_SHEETS}
 
 
 def stock_of(pid: str) -> int | None:
@@ -275,6 +284,511 @@ def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
             if rows:
                 result.append((sname, rows))
         return result
+
+
+def parse_ods_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
+    """Читает все листы из .ods (LibreOffice / Calc) без сторонних библиотек."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as e:
+        raise ValueError("Файл повреждён или это не настоящий .ods.") from e
+    with zf:
+        total_unzip = sum(info.file_size for info in zf.infolist())
+        if total_unzip > MAX_XLSX_UNZIP:
+            raise ValueError("Таблица слишком большая после распаковки.")
+        if "content.xml" not in zf.namelist():
+            raise ValueError("В файле .ods отсутствует content.xml.")
+        root = ET.fromstring(zf.read("content.xml"))
+
+    T = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+    TXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+    result: list[tuple[str, list[list[str]]]] = []
+    expanded_cells = 0
+
+    for table in root.findall(f".//{T}table"):
+        sname = table.attrib.get(f"{T}name", "Лист")
+        rows: list[list[str]] = []
+        for tr in table.findall(f"{T}table-row"):
+            rep_r = int(tr.attrib.get(f"{T}number-rows-repeated", "1"))
+            row: list[str] = []
+            for tc in tr:
+                if tc.tag not in (f"{T}table-cell", f"{T}covered-table-cell"):
+                    continue
+                rep_c = int(tc.attrib.get(f"{T}number-columns-repeated", "1"))
+                val = "\n".join("".join(p.itertext()) for p in tc.findall(f"{TXT}p")).strip()
+                if rep_c > 50 and not val:
+                    continue
+                expanded_cells += rep_c
+                if expanded_cells > MAX_ODS_CELLS:
+                    raise ValueError("Слишком много ячеек в таблице .ods.")
+                row.extend([val] * rep_c)
+            while row and not row[-1]:
+                row.pop()
+            if rep_r > 50 and not row:
+                continue
+            if row:
+                if expanded_cells + len(row) * max(0, rep_r - 1) > MAX_ODS_CELLS:
+                    raise ValueError("Слишком много строк в таблице .ods.")
+                expanded_cells += len(row) * max(0, rep_r - 1)
+                for _ in range(rep_r):
+                    rows.append(list(row))
+        while rows and not rows[-1]:
+            rows.pop()
+        if rows:
+            result.append((sname, rows))
+    if not result:
+        raise ValueError("В файле .ods не найдено данных.")
+    return result
+
+
+def is_mail_base_sheets(sheets: list[tuple[str, list[list[str]]]]) -> bool:
+    """Определяет многолистовую базу почт (Почты / Claude / Gemini / ChatGPT)."""
+    for sname, rows in sheets:
+        if not rows:
+            continue
+        if sname.strip().lower() not in MAIL_BASE_SHEET_CANON:
+            continue
+        norm_hdr = {_norm_col(h) for h in rows[0]}
+        has_mail = any(h in ("почта", "email", "e mail", "mail") for h in norm_hdr)
+        has_marker = any(
+            h in ("пароль почты", "пароль claude", "пароль gemini", "пароль chatgpt", "подписка тариф", "claude", "gemini", "chatgpt")
+            for h in norm_hdr
+        )
+        if has_mail and has_marker:
+            return True
+    return False
+
+
+def _match_mail_base_col(col: str, is_main: bool) -> str | None:
+    c = _norm_col(col)
+    if c in ("№", "no", "num", "#", "номер"):
+        return "num"
+    if c in ("почта", "email", "e mail", "mail", "почта email"):
+        return "email"
+    if c in ("пароль почты", "пароль от почты", "mail password", "email password"):
+        return "mail_password"
+    if not is_main and c in (
+        "пароль claude", "пароль gemini", "пароль chatgpt",
+        "пароль ии", "пароль сервиса", "service password", "пароль аккаунта", "пароль",
+    ):
+        return "service_password"
+    if is_main and c == "пароль":
+        return "mail_password"
+    if is_main and c == "claude":
+        return "svc_Claude"
+    if is_main and c == "gemini":
+        return "svc_Gemini"
+    if is_main and c == "chatgpt":
+        return "svc_ChatGPT"
+    if c in ("подписка тариф", "подписка", "тариф", "plan"):
+        return "plan"
+    if c in ("статус", "status"):
+        return "status"
+    if c in ("дата срок", "дата", "срок", "date"):
+        return "date_info"
+    if c in ("покупатель дата", "покупатель", "buyer"):
+        return "buyer"
+    if c in ("заметка", "примечание", "комментарий", "note"):
+        return "note"
+    return None
+
+
+def parse_mail_base_sheets(sheets: list[tuple[str, list[list[str]]]]) -> dict[str, list[dict]]:
+    """Разбирает листы базы почт (Почты, Claude, Gemini, ChatGPT) в нормализованные записи."""
+    parsed: dict[str, list[dict]] = {}
+    for sname, rows in sheets:
+        canon = MAIL_BASE_SHEET_CANON.get(sname.strip().lower())
+        if not canon or not rows:
+            continue
+        is_main = canon == MAIL_BASE_MAIN
+        hdr = rows[0]
+        col_map: dict[str, int] = {}
+        for i, h in enumerate(hdr):
+            role = _match_mail_base_col(h, is_main)
+            if role and role not in col_map:
+                col_map[role] = i
+        if "email" not in col_map:
+            continue
+
+        def cell(row: list[str], key: str) -> str:
+            idx = col_map.get(key)
+            return row[idx].strip() if (idx is not None and idx < len(row)) else ""
+
+        out_rows: list[dict] = []
+        for idx, row in enumerate(rows[1:], 1):
+            email = cell(row, "email")
+            if not email:
+                continue
+            raw_num = cell(row, "num")
+            try:
+                row_num = int(float(raw_num)) if raw_num else idx
+            except ValueError:
+                row_num = idx
+            if is_main:
+                svc_notes = {
+                    svc: cell(row, f"svc_{svc}")
+                    for svc in MAIL_BASE_SERVICES
+                    if cell(row, f"svc_{svc}")
+                }
+                plan_val = json.dumps(svc_notes, ensure_ascii=False) if svc_notes else ""
+                svc_pw = ""
+                date_info = ""
+            else:
+                plan_val = cell(row, "plan")
+                svc_pw = cell(row, "service_password")
+                date_info = cell(row, "date_info")
+            out_rows.append({
+                "row_num": row_num,
+                "email": email,
+                "mail_password": cell(row, "mail_password"),
+                "service_password": svc_pw,
+                "plan": plan_val,
+                "status": cell(row, "status"),
+                "date_info": date_info,
+                "buyer": cell(row, "buyer"),
+                "note": cell(row, "note"),
+            })
+        parsed[canon] = out_rows
+    return parsed
+
+
+def mail_row_to_entry(row: dict) -> dict | None:
+    """Формирует выдаваемый покупателю аккаунт из строки листа ИИ (только если заполнен пароль ИИ и не продан)."""
+    email = str(row.get("email") or "").strip()
+    svc_pw = str(row.get("service_password") or "").strip()
+    if not email or not svc_pw or is_sold_status(str(row.get("status") or "")):
+        return None
+    extra = []
+    mail_pw = str(row.get("mail_password") or "").strip()
+    plan = str(row.get("plan") or "").strip()
+    date_info = str(row.get("date_info") or "").strip()
+    if mail_pw:
+        extra.append(("Пароль почты", mail_pw))
+    if plan:
+        extra.append(("Тариф", plan))
+    if date_info:
+        extra.append(("Срок", date_info))
+    return {"login": email, "password": svc_pw, **({"extra": extra} if extra else {})}
+
+
+def resolve_sheet_product(sheet: str, catalog: dict, sheet_map: dict[str, str]) -> str | None:
+    """Находит товар для листа Claude / Gemini / ChatGPT (привязка → точное совпадение → уникальное вхождение)."""
+    prods = catalog.get("products", [])
+    by_id = {p["id"]: p["id"] for p in prods}
+    mapped = sheet_map.get(sheet)
+    if mapped and mapped in by_id:
+        return mapped
+    sl = sheet.strip().lower()
+    if sl in by_id:
+        return sl
+    for p in prods:
+        if p["id"].strip().lower() == sl or p["name"].strip().lower() == sl:
+            return p["id"]
+    matches = [p["id"] for p in prods if sl in p["id"].lower() or sl in p["name"].lower()]
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_mail_base_ods(
+    base_by_sheet: dict[str, list[dict]],
+    live_queued_hashes: dict[str, set[str]],
+    sheet_map: dict[str, str],
+) -> bytes:
+    """Собирает валидный 4-листовой .ods (Почты, Claude, Gemini, ChatGPT) с актуальными статусами и продажами."""
+    def clean(v: str) -> str:
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(v or ""))
+
+    def effective_svc_status(r: dict) -> str:
+        st = (r.get("status") or "").strip()
+        if is_sold_status(st):
+            return st
+        if st:
+            return st
+        pid = r.get("product_id") or ""
+        eh = r.get("entry_hash") or ""
+        if pid and eh and eh in live_queued_hashes.get(pid, set()):
+            return "в наличии"
+        return ""
+
+    svc_index: dict[str, dict[str, dict]] = {}
+    for svc in MAIL_BASE_SERVICES:
+        svc_index[svc] = {r["email_key"]: r for r in base_by_sheet.get(svc, [])}
+
+    col_defs = [
+        ("co_num", "cd_num_0", "0.52in"),
+        ("co_email", "cd_txt_0", "2.65in"),
+        ("co_pw", "cd_txt_0", "1.65in"),
+        ("co_svc_a", "cd_txt_0", "1.55in"),
+        ("co_svc_b", "cd_txt_0", "1.45in"),
+        ("co_status", "cd_ctr_0", "1.25in"),
+        ("co_date", "cd_ctr_0", "1.40in"),
+        ("co_buyer", "cd_txt_0", "2.10in"),
+        ("co_note", "cd_txt_0", "2.30in"),
+    ]
+
+    def cell_style(name: str, bg: str, fg: str = "#0f172a", align: str = "start", bold: bool = False, border: str = "#cbd5e1") -> str:
+        wt = "bold" if bold else "normal"
+        return (
+            f'<style:style style:name="{name}" style:family="table-cell" style:parent-style-name="Default">'
+            f'<style:table-cell-properties fo:background-color="{bg}" style:text-align-source="fix" '
+            f'fo:wrap-option="no-wrap" fo:border="0.74pt solid {border}" style:vertical-align="middle"/>'
+            f'<style:paragraph-properties fo:text-align="{align}" fo:margin-left="0.04in" fo:margin-right="0.04in"/>'
+            f'<style:text-properties fo:color="{fg}" style:font-name="Cambria" style:font-size="10.5pt" '
+            f'fo:font-weight="{wt}" style:font-size-asian="10.5pt" style:font-weight-asian="{wt}" '
+            f'style:font-size-complex="10.5pt" style:font-weight-complex="{wt}"/>'
+            f'</style:style>'
+        )
+
+    auto_styles = [
+        "".join(
+            f'<style:style style:name="{cs}" style:family="table-column">'
+            f'<style:table-column-properties fo:break-before="auto" style:column-width="{w}"/></style:style>'
+            for cs, _, w in col_defs
+        ),
+        '<style:style style:name="ro_hdr" style:family="table-row">'
+        '<style:table-row-properties style:row-height="0.30in" fo:break-before="auto" style:use-optimal-row-height="false"/></style:style>',
+        '<style:style style:name="ro_dat" style:family="table-row">'
+        '<style:table-row-properties style:row-height="0.22in" fo:break-before="auto" style:use-optimal-row-height="false"/></style:style>',
+        '<style:style style:name="ta_main" style:family="table" style:master-page-name="Default">'
+        '<style:table-properties table:display="true" style:writing-mode="lr-tb" table:tab-color="#94a3b8"/></style:style>',
+        '<style:style style:name="ta_claude" style:family="table" style:master-page-name="Default">'
+        '<style:table-properties table:display="true" style:writing-mode="lr-tb" table:tab-color="#d97757"/></style:style>',
+        '<style:style style:name="ta_gemini" style:family="table" style:master-page-name="Default">'
+        '<style:table-properties table:display="true" style:writing-mode="lr-tb" table:tab-color="#3b82f6"/></style:style>',
+        '<style:style style:name="ta_chatgpt" style:family="table" style:master-page-name="Default">'
+        '<style:table-properties table:display="true" style:writing-mode="lr-tb" table:tab-color="#10a37f"/></style:style>',
+        cell_style("ch_base", "#e2e8f0", "#0f172a", "center", True, "#94a3b8"),
+        cell_style("ch_base_l", "#e2e8f0", "#0f172a", "start", True, "#94a3b8"),
+        cell_style("ch_claude", "#fde8d8", "#7c2d12", "center", True, "#d97757"),
+        cell_style("ch_claude_l", "#fde8d8", "#7c2d12", "start", True, "#d97757"),
+        cell_style("ch_gemini", "#dbeafe", "#1e3a8a", "center", True, "#3b82f6"),
+        cell_style("ch_gemini_l", "#dbeafe", "#1e3a8a", "start", True, "#3b82f6"),
+        cell_style("ch_chatgpt", "#d1fae5", "#065f46", "center", True, "#10a37f"),
+        cell_style("ch_chatgpt_l", "#d1fae5", "#065f46", "start", True, "#10a37f"),
+        cell_style("cd_num_0", "#ffffff", "#334155", "center"),
+        cell_style("cd_num_1", "#f8fafc", "#334155", "center"),
+        cell_style("cd_txt_0", "#ffffff", "#0f172a", "start"),
+        cell_style("cd_txt_1", "#f8fafc", "#0f172a", "start"),
+        cell_style("cd_ctr_0", "#ffffff", "#0f172a", "center"),
+        cell_style("cd_ctr_1", "#f8fafc", "#0f172a", "center"),
+        cell_style("cd_sold", "#fee2e2", "#991b1b", "center", True, "#fca5a5"),
+        cell_style("cd_avail", "#dcfce7", "#166534", "center", True, "#86efac"),
+    ]
+
+    def text_cell(val: str, st: str) -> str:
+        v = clean(val)
+        if not v:
+            return f'<table:table-cell table:style-name="{st}"/>'
+        return (
+            f'<table:table-cell table:style-name="{st}" office:value-type="string" calcext:value-type="string">'
+            f'<text:p>{xml_escape(v)}</text:p></table:table-cell>'
+        )
+
+    def status_style(val: str, base_ctr: str) -> str:
+        if is_sold_status(val):
+            return "cd_sold"
+        if val.strip().lower() == "в наличии":
+            return "cd_avail"
+        return base_ctr
+
+    def build_table(name: str, tstyle: str, headers: list[str], hstyles: list[str], rows_spec: list[tuple[int, list[tuple[str, str]]]]) -> str:
+        parts = [f'<table:table table:name={quoteattr(name)} table:style-name="{tstyle}">']
+        for cs, ds, _ in col_defs:
+            parts.append(f'<table:table-column table:style-name="{cs}" table:default-cell-style-name="{ds}"/>')
+        parts.append('<table:table-row table:style-name="ro_hdr">')
+        for h, hs in zip(headers, hstyles):
+            parts.append(text_cell(h, hs))
+        parts.append('</table:table-row>')
+        for num, cells in rows_spec:
+            parts.append('<table:table-row table:style-name="ro_dat">')
+            z = (num - 1) % 2 if num > 0 else 0
+            parts.append(
+                f'<table:table-cell table:style-name="cd_num_{z}" office:value-type="float" office:value="{num}" calcext:value-type="float">'
+                f'<text:p>{num}</text:p></table:table-cell>'
+            )
+            for val, st in cells:
+                parts.append(text_cell(val, st))
+            parts.append('</table:table-row>')
+        parts.append('</table:table>')
+        return "".join(parts)
+
+    sheet_specs = []
+    db_ranges = []
+    total_non_empty = 0
+
+    # Overview sheet Почты
+    main_rows = base_by_sheet.get(MAIL_BASE_MAIN, [])
+    main_spec = []
+    for idx, r in enumerate(main_rows, 1):
+        z = (idx - 1) % 2
+        num = r["row_num"] or idx
+        manual_svc = {}
+        if r.get("plan"):
+            try:
+                loaded = json.loads(r["plan"])
+                if isinstance(loaded, dict):
+                    manual_svc = loaded
+            except ValueError:
+                pass
+        svc_vals = []
+        sold_summaries = []
+        any_sold = False
+        for svc in MAIL_BASE_SERVICES:
+            srow = svc_index[svc].get(r["email_key"])
+            sv = effective_svc_status(srow) if srow else ""
+            if not sv:
+                sv = str(manual_svc.get(svc) or "")
+            svc_vals.append(sv)
+            if srow and is_sold_status(srow.get("status", "")):
+                any_sold = True
+                if srow.get("buyer"):
+                    sold_summaries.append(f"{svc}: {srow['buyer']}")
+        st_val = (r.get("status") or "").strip() or ("продано" if any_sold else "")
+        buyer_val = (r.get("buyer") or "").strip() or "; ".join(sold_summaries)
+        cells = [
+            (r["email"], f"cd_txt_{z}"),
+            (r["mail_password"], f"cd_txt_{z}"),
+            (svc_vals[0], status_style(svc_vals[0], f"cd_ctr_{z}")),
+            (svc_vals[1], status_style(svc_vals[1], f"cd_ctr_{z}")),
+            (svc_vals[2], status_style(svc_vals[2], f"cd_ctr_{z}")),
+            (st_val, status_style(st_val, f"cd_ctr_{z}")),
+            (buyer_val, f"cd_txt_{z}"),
+            (r["note"], f"cd_txt_{z}"),
+        ]
+        total_non_empty += 1 + sum(1 for v, _ in cells if v)
+        main_spec.append((num, cells))
+    total_non_empty += 9
+    sheet_specs.append(build_table(
+        MAIL_BASE_MAIN, "ta_main",
+        ["№", "Почта", "Пароль почты", "Claude", "Gemini", "ChatGPT", "Статус", "Покупатель / дата", "Заметка"],
+        ["ch_base", "ch_base_l", "ch_base_l", "ch_claude", "ch_gemini", "ch_chatgpt", "ch_base", "ch_base_l", "ch_base_l"],
+        main_spec,
+    ))
+    db_ranges.append(
+        f'<table:database-range table:name="__Anonymous_Sheet_DB__0" '
+        f'table:target-range-address="{MAIL_BASE_MAIN}.A1:{MAIL_BASE_MAIN}.I{max(1, len(main_spec) + 1)}" '
+        f'table:display-filter-buttons="true"/>'
+    )
+
+    svc_styles = {
+        "Claude": ("ta_claude", "ch_claude", "ch_claude_l"),
+        "Gemini": ("ta_gemini", "ch_gemini", "ch_gemini_l"),
+        "ChatGPT": ("ta_chatgpt", "ch_chatgpt", "ch_chatgpt_l"),
+    }
+    for sidx, svc in enumerate(MAIL_BASE_SERVICES, 1):
+        ts, hc, hl = svc_styles[svc]
+        srows = base_by_sheet.get(svc, [])
+        spec = []
+        for idx, r in enumerate(srows, 1):
+            z = (idx - 1) % 2
+            num = r["row_num"] or idx
+            st_val = effective_svc_status(r)
+            cells = [
+                (r["email"], f"cd_txt_{z}"),
+                (r["mail_password"], f"cd_txt_{z}"),
+                (r["service_password"], f"cd_txt_{z}"),
+                (r["plan"], f"cd_ctr_{z}"),
+                (st_val, status_style(st_val, f"cd_ctr_{z}")),
+                (r["date_info"], f"cd_ctr_{z}"),
+                (r["buyer"], f"cd_txt_{z}"),
+                (r["note"], f"cd_txt_{z}"),
+            ]
+            total_non_empty += 1 + sum(1 for v, _ in cells if v)
+            spec.append((num, cells))
+        total_non_empty += 9
+        sheet_specs.append(build_table(
+            svc, ts,
+            ["№", "Почта", "Пароль почты", f"Пароль {svc}", "Подписка / тариф", "Статус", "Дата / срок", "Покупатель", "Заметка"],
+            [hc, hl, hl, hl, hc, hc, hc, hl, hl],
+            spec,
+        ))
+        db_ranges.append(
+            f'<table:database-range table:name="__Anonymous_Sheet_DB__{sidx}" '
+            f'table:target-range-address="{svc}.A1:{svc}.I{max(1, len(spec) + 1)}" '
+            f'table:display-filter-buttons="true"/>'
+        )
+
+    content_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" '
+        'xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0" '
+        'office:version="1.3">'
+        '<office:scripts/>'
+        '<office:font-face-decls>'
+        '<style:font-face style:name="Cambria" style:font-family-generic="roman" style:font-pitch="variable"/>'
+        '</office:font-face-decls>'
+        f'<office:automatic-styles>{"".join(auto_styles)}</office:automatic-styles>'
+        '<office:body><office:spreadsheet>'
+        f'{"".join(sheet_specs)}'
+        '<table:named-expressions/>'
+        f'<table:database-ranges>{"".join(db_ranges)}</table:database-ranges>'
+        '</office:spreadsheet></office:body></office:document-content>'
+    )
+
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-styles '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
+        'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" '
+        'office:version="1.3">'
+        '<office:font-face-decls>'
+        '<style:font-face style:name="Cambria" style:font-family-generic="roman" style:font-pitch="variable"/>'
+        '</office:font-face-decls>'
+        '<office:styles>'
+        '<style:default-style style:family="table-cell">'
+        '<style:text-properties style:font-name="Cambria" style:font-size="10.5pt" fo:color="#0f172a"/>'
+        '</style:default-style>'
+        '<style:style style:name="Default" style:family="table-cell"/>'
+        '</office:styles>'
+        '<office:automatic-styles>'
+        '<style:page-layout style:name="pm1">'
+        '<style:page-layout-properties style:writing-mode="lr-tb" fo:margin-top="0.4in" fo:margin-bottom="0.4in" fo:margin-left="0.4in" fo:margin-right="0.4in"/>'
+        '</style:page-layout>'
+        '</office:automatic-styles>'
+        '<office:master-styles>'
+        '<style:master-page style:name="Default" style:page-layout-name="pm1"/>'
+        '</office:master-styles>'
+        '</office:document-styles>'
+    )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    meta_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-meta '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'office:version="1.3">'
+        '<office:meta>'
+        '<meta:generator>shopbot</meta:generator>'
+        f'<dc:date>{now_iso}</dc:date>'
+        f'<meta:document-statistic meta:table-count="4" meta:cell-count="{total_non_empty}" meta:object-count="0"/>'
+        '</office:meta></office:document-meta>'
+    )
+
+    manifest_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'
+        '<manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>'
+        '<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>'
+        '<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        '</manifest:manifest>'
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("styles.xml", styles_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("meta.xml", meta_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("content.xml", content_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("META-INF/manifest.xml", manifest_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    return buf.getvalue()
 
 
 def parse_csv_rows(raw: bytes) -> list[list[str]]:
@@ -527,12 +1041,12 @@ def _rows_to_accounts(rows: list[list[str]], catalog: dict, target_pid: str | No
 
 
 def parse_accounts_upload(filename: str, raw: bytes, catalog: dict, target_pid: str | None = None) -> tuple[dict[str, list], list, dict[str, int]]:
-    """Читает загруженную таблицу (.xlsx, .csv, .tsv, .txt) и раскладывает аккаунты по товарам."""
+    """Читает загруженную таблицу (.ods, .xlsx, .csv, .tsv, .txt) и раскладывает аккаунты по товарам."""
     ext = Path(filename or "").suffix.lower()
     if ext == ".xls":
-        raise ValueError("Старый формат .xls не поддерживается — пересохраните таблицу в Excel как .xlsx или .csv.")
-    if ext == ".xlsx":
-        sheets = parse_xlsx_sheets(raw)
+        raise ValueError("Старый формат .xls не поддерживается — пересохраните таблицу как .ods, .xlsx или .csv.")
+    if ext in (".xlsx", ".ods"):
+        sheets = parse_ods_sheets(raw) if ext == ".ods" else parse_xlsx_sheets(raw)
         grouped: dict[str, list] = {}
         unassigned: list = []
         unknown: dict[str, int] = {}
