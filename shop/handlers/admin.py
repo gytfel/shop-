@@ -25,11 +25,17 @@ from shop.accounts import (
     build_mail_base_ods,
     build_template_xlsx,
     build_xlsx_bytes,
+    extract_headerless_mail_rows,
+    extract_headerless_mail_rows_from_sheets,
+    extract_headerless_mail_rows_from_text,
+    extract_simple_mail_rows,
+    extract_simple_mail_rows_from_sheets,
     is_mail_base_sheets,
     mail_row_to_entry,
     mask_secret,
     parse_account_line,
     parse_accounts_upload,
+    parse_csv_rows,
     parse_mail_base_sheets,
     parse_ods_sheets,
     parse_xlsx_sheets,
@@ -571,6 +577,55 @@ def _mail_base_summary_lines(catalog: dict) -> list[str]:
     return lines
 
 
+def _build_simple_mail_import_report(fname: str, rows: list[dict]) -> str:
+    """Дописывает простой список почт в «Почты» и создаёт черновики на листах Claude / Gemini / ChatGPT."""
+    st = upsert_mail_base_rows(MAIL_BASE_MAIN, rows, preserve_existing_status=True)
+    new_rows = st["new_rows"]
+    svc_added: list[str] = []
+    if new_rows:
+        drafts = [
+            {
+                "row_num": r["row_num"],
+                "email": r["email"],
+                "mail_password": r["mail_password"],
+                "service_password": "",
+                "plan": "",
+                "status": "",
+                "date_info": "",
+                "buyer": "",
+                "note": "",
+            }
+            for r in new_rows
+        ]
+        for svc in MAIL_BASE_SERVICES:
+            sst = upsert_mail_base_rows(svc, drafts, only_new=True)
+            if sst["added"]:
+                svc_added.append(f"{svc} (+{sst['added']})")
+    num_range = ""
+    if st["added"] and st["first_num"]:
+        num_range = f" (№{st['first_num']})" if st["first_num"] == st["last_num"] else f" (№{st['first_num']}–№{st['last_num']})"
+    extra_parts = []
+    if st["updated"]:
+        extra_parts.append(f"обновлено: {st['updated']}")
+    if st["dupes"]:
+        extra_parts.append(f"дублей пропущено: {st['dupes']}")
+    if st["kept_sold"]:
+        extra_parts.append(f"проданных не тронуто: {st['kept_sold']}")
+    extra_s = f", {', '.join(extra_parts)}" if extra_parts else ""
+    lines = [
+        f"• <b>{MAIL_BASE_MAIN}</b>: +{st['added']} новых{num_range}{extra_s} → всего {st['total_in_sheet']} шт.",
+    ]
+    if svc_added:
+        lines.append(f"• Черновики на листах ИИ: {', '.join(svc_added)}")
+    elif not st["added"]:
+        lines.append("• Новых почт не было — существующие записи и отметки о продажах сохранены.")
+    return (
+        f"📥 <b>Почты из {html.escape(fname)} добавлены в базу</b>\n\n"
+        + "\n".join(lines)
+        + "\n\nСкачать объединённый файл (чтобы дописать пароли ИИ): /base"
+    )
+
+
 async def _handle_mail_base_import(message: Message, fname: str, sheets: list[tuple[str, list[list[str]]]], catalog: dict) -> None:
     parsed = parse_mail_base_sheets(sheets)
     if not parsed:
@@ -579,31 +634,67 @@ async def _handle_mail_base_import(message: Message, fname: str, sheets: list[tu
     smap = get_sheet_map()
     by_id = {p["id"]: p for p in catalog.get("products", [])}
     lines = []
+    main_new_rows: list[dict] = []
     if MAIL_BASE_MAIN in parsed:
         st = upsert_mail_base_rows(MAIL_BASE_MAIN, parsed[MAIL_BASE_MAIN])
-        kept = f", проданных не тронуто: {st['kept_sold']}" if st["kept_sold"] else ""
-        lines.append(f"• <b>{MAIL_BASE_MAIN}</b>: {st['total']} шт. (+{st['added']} новых, обновл.: {st['updated']}{kept})")
+        main_new_rows = st["new_rows"]
+        num_range = ""
+        if st["added"] and st["first_num"]:
+            num_range = f" №{st['first_num']}" if st["first_num"] == st["last_num"] else f" №{st['first_num']}–№{st['last_num']}"
+        parts_info = [f"+{st['added']} новых{num_range}"]
+        if st["updated"]:
+            parts_info.append(f"обновл.: {st['updated']}")
+        if st["kept_sold"]:
+            parts_info.append(f"проданных не тронуто: {st['kept_sold']}")
+        lines.append(f"• <b>{MAIL_BASE_MAIN}</b>: {st['total']} строк ({', '.join(parts_info)}) → всего {st['total_in_sheet']} шт.")
     unmapped = []
     for svc in MAIL_BASE_SERVICES:
-        if svc not in parsed:
+        svc_in_file = parsed.get(svc)
+        if svc_in_file is None and not main_new_rows:
             continue
-        st = upsert_mail_base_rows(svc, parsed[svc])
+        explicit_keys = {str(r.get("email") or "").strip().lower() for r in (svc_in_file or [])}
+        draft_from_main = [
+            {
+                "row_num": r["row_num"],
+                "email": r["email"],
+                "mail_password": r["mail_password"],
+                "service_password": "",
+                "plan": "",
+                "status": "",
+                "date_info": "",
+                "buyer": "",
+                "note": "",
+            }
+            for r in main_new_rows
+            if r["email"].strip().lower() not in explicit_keys
+        ]
+        cloned_added = 0
+        st = {"total": 0, "added": 0, "updated": 0, "kept_sold": 0, "total_in_sheet": 0}
+        if svc_in_file is not None:
+            st = upsert_mail_base_rows(svc, svc_in_file)
+        if draft_from_main:
+            cst = upsert_mail_base_rows(svc, draft_from_main, only_new=True)
+            cloned_added = cst["added"]
+            st["total_in_sheet"] = cst["total_in_sheet"]
+        if svc_in_file is None and not cloned_added:
+            continue
         rows = list_mail_base(svc).get(svc, [])
         ready = sum(1 for r in rows if mail_row_to_entry(r) is not None)
         sold = sum(1 for r in rows if is_sold_status(r.get("status", "")))
         pid = resolve_sheet_product(svc, catalog, smap)
+        clone_s = f", черновиков из «{MAIL_BASE_MAIN}»: +{cloned_added}" if cloned_added else ""
         if pid and pid in by_id:
             _, added, dupes = _sync_mail_base_sheet(svc, pid)
             dup_s = f", дублей/выдано: {dupes}" if dupes else ""
             lines.append(
                 f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])} (<code>{html.escape(pid)}</code>): "
-                f"{st['total']} строк · готово: {ready} (+{added}{dup_s}) · продано: {sold}"
+                f"{len(rows)} шт. · готово: {ready} (+{added}{dup_s}) · продано: {sold}{clone_s}"
             )
         else:
             if ready > 0:
                 unmapped.append(f"<code>/base map {svc} id</code>")
             lines.append(
-                f"• <b>{svc}</b>: {st['total']} строк · готово: {ready} · продано: {sold}"
+                f"• <b>{svc}</b>: {len(rows)} шт. · готово: {ready} · продано: {sold}{clone_s}"
                 + (f" (пароль {svc} заполнен — привяжите товар)" if ready else f" (заполните «Пароль {svc}»)")
             )
     note = ""
@@ -690,8 +781,9 @@ async def cmd_base(message: Message, command: CommandObject, bot: Bot) -> None:
     if not mail_base_count():
         await message.answer(
             "База почт пока пуста.\n\n"
-            "Скиньте файл <code>crowmail_pochty_sorted.ods</code> (листы Почты / Claude / Gemini / ChatGPT) прямо в этот чат.\n"
-            "Бот сохранит все строки, будет продавать те, где заполнен «Пароль Claude / Gemini / ChatGPT», и отмечать проданные.\n\n"
+            "Скиньте файл <code>crowmail_pochty_sorted.ods</code> или любой простой список почт "
+            "(<code>.ods</code>, <code>.xlsx</code>, <code>.csv</code>, <code>.txt</code>) прямо в этот чат.\n"
+            "Бот сохранит все строки, пронумерует их по порядку, будет продавать те, где заполнен «Пароль Claude / Gemini / ChatGPT», и отмечать проданные.\n\n"
             "Привязать лист к товару: <code>/base map Claude id</code>"
         )
         return
@@ -716,14 +808,30 @@ async def _handle_table_import(message: Message, bot: Bot, target_pid: str | Non
     doc = message.document
     fname = doc.file_name or "accounts.xlsx"
     ext = Path(fname).suffix.lower()
+    mail_candidates: list[dict] | None = None
     try:
         raw = await _download_doc(message, bot)
         catalog, _ = await read_catalog()
-        if target_pid is None and ext in (".ods", ".xlsx"):
-            sheets = parse_ods_sheets(raw) if ext == ".ods" else parse_xlsx_sheets(raw)
-            if is_mail_base_sheets(sheets):
-                await _handle_mail_base_import(message, fname, sheets, catalog)
-                return
+        if target_pid is None:
+            if ext in (".ods", ".xlsx"):
+                sheets = parse_ods_sheets(raw) if ext == ".ods" else parse_xlsx_sheets(raw)
+                if is_mail_base_sheets(sheets):
+                    await _handle_mail_base_import(message, fname, sheets, catalog)
+                    return
+                simple_mail = extract_simple_mail_rows_from_sheets(sheets)
+                if simple_mail:
+                    await message.answer(_build_simple_mail_import_report(fname, simple_mail))
+                    return
+                mail_candidates = extract_headerless_mail_rows_from_sheets(sheets)
+            elif ext in (".csv", ".tsv"):
+                csv_rows = parse_csv_rows(raw)
+                simple_mail = extract_simple_mail_rows(csv_rows)
+                if simple_mail:
+                    await message.answer(_build_simple_mail_import_report(fname, simple_mail))
+                    return
+                mail_candidates = extract_headerless_mail_rows(csv_rows)
+            else:
+                mail_candidates = extract_headerless_mail_rows_from_text(raw)
         grouped, unassigned, unknown = parse_accounts_upload(fname, raw, catalog, target_pid=target_pid)
     except Exception as e:
         await message.answer(f"Не удалось прочитать таблицу «{html.escape(fname)}»: {html.escape(str(e))}")
@@ -771,11 +879,21 @@ async def _handle_table_import(message: Message, bot: Bot, target_pid: str | Non
 
     if unassigned:
         prods = catalog.get("products", [])
-        if not prods:
+        if not prods and not mail_candidates:
             await message.answer(f"В таблице {len(unassigned)} аккаунтов, но в каталоге пока нет товаров. Добавьте товар через /add и отправьте файл снова.")
             return
-        tok = _store_pending_import({"mode": "pick", "unassigned": unassigned, "unknown": unknown})
-        rows = [[InlineKeyboardButton(
+        payload = {"mode": "pick", "unassigned": unassigned, "unknown": unknown}
+        if mail_candidates:
+            payload["mail_rows"] = mail_candidates
+            payload["fname"] = fname
+        tok = _store_pending_import(payload)
+        rows = []
+        if mail_candidates:
+            rows.append([InlineKeyboardButton(
+                text=f"📥 В базу почт ({len(mail_candidates)} шт. → Почты + ИИ)",
+                callback_data=f"imp:mail:{tok}",
+            )])
+        rows += [[InlineKeyboardButton(
             text=f"{p['name']} ({stock_of(p['id']) if stock_of(p['id']) is not None else '∞'})",
             callback_data=f"imp:pick:{tok}:{p['id']}",
         )] for p in prods[:20]]
@@ -783,7 +901,8 @@ async def _handle_table_import(message: Message, bot: Bot, target_pid: str | Non
         note = "\n<i>Показаны первые 20 товаров. Для остальных используйте /accounts id.</i>" if len(prods) > 20 else ""
         await message.answer(
             f"📊 В файле <b>{html.escape(fname)}</b> найдено позиций: <b>{len(unassigned)}</b>.\n"
-            f"Колонка «Товар» не найдена — выберите товар, куда их загрузить:{note}",
+            + ("Куда добавить эти почты?" if mail_candidates else "Колонка «Товар» не найдена — выберите товар, куда их загрузить:")
+            + note,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         return
@@ -973,6 +1092,10 @@ async def import_callback(call: CallbackQuery) -> None:
     catalog, _ = await read_catalog()
     if action == "go" and data.get("mode") == "grouped":
         report = _commit_import(data["grouped"], data.get("unknown", {}), catalog)
+        await call.message.edit_text(report)
+        return
+    if action == "mail" and data.get("mail_rows"):
+        report = _build_simple_mail_import_report(data.get("fname") or "pochty", data["mail_rows"])
         await call.message.edit_text(report)
         return
     if action == "pick" and len(parts) == 4 and data.get("mode") == "pick":
