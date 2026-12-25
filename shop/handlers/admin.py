@@ -15,15 +15,25 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 from config import ADMIN_ID, WEBHOOK_SECRET
 from shop.accounts import (
     ACCOUNT_DELIMS,
+    MAIL_BASE_MAIN,
+    MAIL_BASE_SERVICES,
+    MAIL_BASE_SHEET_CANON,
     MAX_IMPORT_BYTES,
     account_fields,
     account_hash,
     add_accounts_to_product,
+    build_mail_base_ods,
     build_template_xlsx,
     build_xlsx_bytes,
+    is_mail_base_sheets,
+    mail_row_to_entry,
     mask_secret,
     parse_account_line,
     parse_accounts_upload,
+    parse_mail_base_sheets,
+    parse_ods_sheets,
+    parse_xlsx_sheets,
+    resolve_sheet_product,
     stock_of,
 )
 from shop.catalog import delete_file, put_file, read_catalog, save_catalog
@@ -39,23 +49,31 @@ from shop.storage import (
     delete_delivery_product,
     delete_promo,
     existing_hashes,
+    existing_queued_hashes,
     get_order,
+    get_sheet_map,
+    is_sold_status,
     issued_count,
     list_delivery_items,
     list_delivery_summary,
+    list_mail_base,
     list_promos,
     list_recent_orders,
     low_stock_threshold,
+    mail_base_count,
+    mark_mail_base_synced,
     remind_after_minutes,
     reset_issued_history,
     save_promo,
     send_backup,
     set_delivery_text,
     set_setting,
+    set_sheet_map,
     set_user_unsub,
     stars_enabled,
     stats_text,
     update_order_status,
+    upsert_mail_base_rows,
     user_counts,
 )
 
@@ -97,7 +115,8 @@ async def admin_help(message: Message) -> None:
         "/orders — последние заказы и оплаты\n"
         "/order <code>номер</code> — подробности заказа\n"
         "/stats — выручка и популярные товары\n"
-        "/accounts — аккаунты (логин/пароль) и загрузка таблиц .xlsx/.csv\n"
+        "/accounts — аккаунты (логин/пароль) и загрузка таблиц .ods/.xlsx/.csv\n"
+        "/base — база почт и ИИ (выгрузить обновлённый .ods, привязать листы к товарам)\n"
         "/template — скачать шаблон Excel (.xlsx) для аккаунтов\n"
         "/delivery — что выдаётся после оплаты; <code>/delivery id текст</code> задаёт текст\n"
         "/keys <code>id</code> — добавить ключи или строки <code>логин:пароль</code>\n"
@@ -512,12 +531,199 @@ def _store_pending_import(payload: dict) -> str:
     return tok
 
 
+def _sync_mail_base_sheet(sheet: str, pid: str) -> tuple[int, int, int]:
+    """Синхронизирует готовые (непроданные с паролем ИИ) строки листа mail_base в склад товара."""
+    rows = list_mail_base(sheet).get(sheet, [])
+    entries, links = [], []
+    for r in rows:
+        entry = mail_row_to_entry(r)
+        if not entry:
+            continue
+        entries.append(entry)
+        links.append((r["email_key"], account_hash(entry)))
+    if not entries:
+        return 0, 0, 0
+    added, dupes = add_accounts_to_product(pid, entries)
+    mark_mail_base_synced(sheet, pid, links)
+    return len(entries), added, dupes
+
+
+def _mail_base_summary_lines(catalog: dict) -> list[str]:
+    base = list_mail_base()
+    smap = get_sheet_map()
+    by_id = {p["id"]: p for p in catalog.get("products", [])}
+    lines = []
+    main_rows = base.get(MAIL_BASE_MAIN, [])
+    if main_rows:
+        lines.append(f"• <b>{MAIL_BASE_MAIN}</b>: {len(main_rows)} почт")
+    for svc in MAIL_BASE_SERVICES:
+        rows = base.get(svc, [])
+        if not rows:
+            continue
+        sold = sum(1 for r in rows if is_sold_status(r.get("status", "")))
+        ready = sum(1 for r in rows if mail_row_to_entry(r) is not None)
+        pid = resolve_sheet_product(svc, catalog, smap)
+        if pid and pid in by_id:
+            link = f"→ {html.escape(by_id[pid]['name'])} (<code>{html.escape(pid)}</code>, в продаже: {stock_of(pid) or 0})"
+        else:
+            link = f"не привязан (<code>/base map {svc} id</code>)"
+        lines.append(f"• <b>{svc}</b>: {len(rows)} строк · готово: {ready} · продано: {sold} · {link}")
+    return lines
+
+
+async def _handle_mail_base_import(message: Message, fname: str, sheets: list[tuple[str, list[list[str]]]], catalog: dict) -> None:
+    parsed = parse_mail_base_sheets(sheets)
+    if not parsed:
+        await message.answer(f"В файле «{html.escape(fname)}» не нашлось строк с почтами.")
+        return
+    smap = get_sheet_map()
+    by_id = {p["id"]: p for p in catalog.get("products", [])}
+    lines = []
+    if MAIL_BASE_MAIN in parsed:
+        st = upsert_mail_base_rows(MAIL_BASE_MAIN, parsed[MAIL_BASE_MAIN])
+        kept = f", проданных не тронуто: {st['kept_sold']}" if st["kept_sold"] else ""
+        lines.append(f"• <b>{MAIL_BASE_MAIN}</b>: {st['total']} шт. (+{st['added']} новых, обновл.: {st['updated']}{kept})")
+    unmapped = []
+    for svc in MAIL_BASE_SERVICES:
+        if svc not in parsed:
+            continue
+        st = upsert_mail_base_rows(svc, parsed[svc])
+        rows = list_mail_base(svc).get(svc, [])
+        ready = sum(1 for r in rows if mail_row_to_entry(r) is not None)
+        sold = sum(1 for r in rows if is_sold_status(r.get("status", "")))
+        pid = resolve_sheet_product(svc, catalog, smap)
+        if pid and pid in by_id:
+            _, added, dupes = _sync_mail_base_sheet(svc, pid)
+            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+            lines.append(
+                f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])} (<code>{html.escape(pid)}</code>): "
+                f"{st['total']} строк · готово: {ready} (+{added}{dup_s}) · продано: {sold}"
+            )
+        else:
+            if ready > 0:
+                unmapped.append(f"<code>/base map {svc} id</code>")
+            lines.append(
+                f"• <b>{svc}</b>: {st['total']} строк · готово: {ready} · продано: {sold}"
+                + (f" (пароль {svc} заполнен — привяжите товар)" if ready else f" (заполните «Пароль {svc}»)")
+            )
+    note = ""
+    if unmapped:
+        note = "\n\nПривязать листы к товарам:\n" + "\n".join(unmapped)
+    await message.answer(
+        f"📥 <b>База {html.escape(fname)} сохранена</b>\n\n"
+        + "\n".join(lines)
+        + note
+        + "\n\nСкачать актуальную таблицу с отметками: /base"
+    )
+
+
+async def _send_mail_base_ods(bot: Bot, chat_id: int, caption: str) -> None:
+    base = list_mail_base()
+    smap = get_sheet_map()
+    live_queued: dict[str, set[str]] = {}
+    for rows in base.values():
+        for r in rows:
+            pid = r.get("product_id") or ""
+            if pid and pid not in live_queued:
+                live_queued[pid] = existing_queued_hashes(pid)
+    raw = build_mail_base_ods(base, live_queued, smap)
+    await bot.send_document(
+        chat_id,
+        BufferedInputFile(raw, filename="crowmail_pochty_sorted.ods"),
+        caption=caption,
+    )
+
+
+@router.message(Command("base"))
+async def cmd_base(message: Message, command: CommandObject, bot: Bot) -> None:
+    catalog, _ = await read_catalog()
+    by_id = {p["id"]: p for p in catalog.get("products", [])}
+    parts = (command.args or "").split()
+    sub = parts[0].lower() if parts else ""
+
+    if sub == "map":
+        if len(parts) != 3:
+            await message.answer(
+                "Формат: <code>/base map Claude id_товара</code>\n"
+                "Листы: Claude, Gemini, ChatGPT. Отвязать: <code>/base map Claude off</code>\n"
+                "Список id товаров: /products"
+            )
+            return
+        canon = MAIL_BASE_SHEET_CANON.get(parts[1].lower())
+        if canon not in MAIL_BASE_SERVICES:
+            await message.answer("Укажите лист: <code>Claude</code>, <code>Gemini</code> или <code>ChatGPT</code>.")
+            return
+        target = parts[2].strip()
+        if target.lower() in ("off", "clear", "-"):
+            set_sheet_map(canon, None)
+            await message.answer(f"✅ Лист <b>{canon}</b> отвязан от товара.")
+            return
+        if target not in by_id:
+            await message.answer("Нет товара с таким id. Список: /products")
+            return
+        set_sheet_map(canon, target)
+        ready, added, dupes = _sync_mail_base_sheet(canon, target)
+        dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+        await message.answer(
+            f"✅ Лист <b>{canon}</b> привязан к «{html.escape(by_id[target]['name'])}» (<code>{html.escape(target)}</code>).\n"
+            f"Готовых строк: {ready} · добавлено в склад: +{added}{dup_s}."
+        )
+        return
+
+    if sub == "sync":
+        if not mail_base_count():
+            await message.answer("База пока пуста. Скиньте файл <code>crowmail_pochty_sorted.ods</code> в этот чат.")
+            return
+        smap = get_sheet_map()
+        out = []
+        for svc in MAIL_BASE_SERVICES:
+            pid = resolve_sheet_product(svc, catalog, smap)
+            if not pid or pid not in by_id:
+                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>)")
+                continue
+            ready, added, dupes = _sync_mail_base_sheet(svc, pid)
+            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{dup_s})")
+        await message.answer("🔄 <b>Синхронизация базы со складом</b>\n\n" + "\n".join(out))
+        return
+
+    if not mail_base_count():
+        await message.answer(
+            "База почт пока пуста.\n\n"
+            "Скиньте файл <code>crowmail_pochty_sorted.ods</code> (листы Почты / Claude / Gemini / ChatGPT) прямо в этот чат.\n"
+            "Бот сохранит все строки, будет продавать те, где заполнен «Пароль Claude / Gemini / ChatGPT», и отмечать проданные.\n\n"
+            "Привязать лист к товару: <code>/base map Claude id</code>"
+        )
+        return
+
+    summary = _mail_base_summary_lines(catalog)
+    await _send_mail_base_ods(
+        bot,
+        message.from_user.id,
+        "📊 Актуальная база (crowmail_pochty_sorted.ods) — проданные строки отмечены статусом, датой и покупателем.",
+    )
+    await message.answer(
+        "📊 <b>База почт и ИИ-аккаунтов</b>\n\n"
+        + "\n".join(summary)
+        + "\n\nКоманды:\n"
+        "• /base — скачать обновлённый <code>.ods</code>\n"
+        "• <code>/base map Claude id</code> — привязать лист к товару\n"
+        "• /base sync — догрузить готовые аккаунты в склад"
+    )
+
+
 async def _handle_table_import(message: Message, bot: Bot, target_pid: str | None = None, auto_commit: bool = False) -> None:
     doc = message.document
     fname = doc.file_name or "accounts.xlsx"
+    ext = Path(fname).suffix.lower()
     try:
         raw = await _download_doc(message, bot)
         catalog, _ = await read_catalog()
+        if target_pid is None and ext in (".ods", ".xlsx"):
+            sheets = parse_ods_sheets(raw) if ext == ".ods" else parse_xlsx_sheets(raw)
+            if is_mail_base_sheets(sheets):
+                await _handle_mail_base_import(message, fname, sheets, catalog)
+                return
         grouped, unassigned, unknown = parse_accounts_upload(fname, raw, catalog, target_pid=target_pid)
     except Exception as e:
         await message.answer(f"Не удалось прочитать таблицу «{html.escape(fname)}»: {html.escape(str(e))}")
@@ -628,9 +834,10 @@ async def cmd_accounts(message: Message, command: CommandObject, state: FSMConte
             "👤 <b>Аккаунты и загрузка таблиц</b>\n\n"
             + ("\n".join(lines) if lines else "Товаров пока нет. Добавьте первый товар через /add.")
             + "\n\n<b>Как пополнять:</b>\n"
-            "1. Скиньте файл <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> прямо в чат (или после <code>/accounts id</code>).\n"
+            "1. Скиньте файл <code>.ods</code>, <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> прямо в чат (или после <code>/accounts id</code>).\n"
             "2. В строке можно передавать <code>логин:пароль</code>, либо колонки таблицы.\n\n"
             "Команды:\n"
+            "• /base — база почт и выгрузка обновлённого <code>.ods</code> с проданными\n"
             "• /template — скачать готовый Excel-шаблон <code>.xlsx</code>\n"
             "• <code>/accounts id</code> — загрузить аккаунты в товар\n"
             "• <code>/accounts id list</code> — посмотреть очередь на выдачу\n"
@@ -720,7 +927,7 @@ async def cmd_accounts(message: Message, command: CommandObject, state: FSMConte
     await state.set_state(AccountsWait.wait)
     await state.update_data(pid=pid)
     await message.answer(
-        f"Пришлите файл <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> со списком аккаунтов "
+        f"Пришлите файл <code>.ods</code>, <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> со списком аккаунтов "
         f"для «<b>{html.escape(known[pid]['name'])}</b>» — либо вставьте строки сюда в формате:\n"
         "<code>логин:пароль</code> (по одной строке на аккаунт).\n\nОтмена: /cancel"
     )
@@ -751,7 +958,7 @@ async def accounts_wait_text(message: Message, state: FSMContext) -> None:
 
 @router.message(AccountsWait.wait)
 async def accounts_wait_invalid(message: Message) -> None:
-    await message.answer("Нужен файл (.xlsx, .csv, .txt) или текст со строками аккаунтов. Отмена: /cancel")
+    await message.answer("Нужен файл (.ods, .xlsx, .csv, .txt) или текст со строками аккаунтов. Отмена: /cancel")
 
 
 @router.callback_query(F.data.startswith("imp:"))
@@ -1320,10 +1527,10 @@ async def admin_document_drop(message: Message, bot: Bot) -> None:
         return
     fname = message.document.file_name or ""
     ext = Path(fname).suffix.lower()
-    if ext not in (".xlsx", ".csv", ".tsv", ".txt", ".xls"):
+    if ext not in (".ods", ".xlsx", ".csv", ".tsv", ".txt", ".xls"):
         await message.answer(
-            "Для пополнения аккаунтов пришлите таблицу <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> "
-            "(шаблон: /template).\nЧтобы прикрепить файл к товару — используйте <code>/file id</code>."
+            "Для пополнения аккаунтов пришлите таблицу <code>.ods</code>, <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> "
+            "(шаблон: /template, база почт: /base).\nЧтобы прикрепить файл к товару — используйте <code>/file id</code>."
         )
         return
     await _handle_table_import(message, bot, target_pid=None, auto_commit=False)
