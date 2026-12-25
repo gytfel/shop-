@@ -861,12 +861,34 @@ def _row_to_mail_base(r: sqlite3.Row) -> dict:
     }
 
 
-def upsert_mail_base_rows(sheet: str, rows: list[dict]) -> dict[str, int]:
-    """Сохраняет строки листа в mail_base, не затирая уже проданные аккаунты."""
+def upsert_mail_base_rows(
+    sheet: str,
+    rows: list[dict],
+    only_new: bool = False,
+    preserve_existing_status: bool = False,
+) -> dict:
+    """Сохраняет строки листа в mail_base, продолжая нумерацию и не затирая проданные аккаунты."""
     conn = get_conn()
     now = time.time()
-    stats = {"total": 0, "added": 0, "updated": 0, "kept_sold": 0}
+    stats: dict = {
+        "total": 0,
+        "added": 0,
+        "updated": 0,
+        "kept_sold": 0,
+        "dupes": 0,
+        "new_rows": [],
+        "first_num": 0,
+        "last_num": 0,
+        "total_in_sheet": 0,
+    }
     with conn:
+        num_rows = conn.execute(
+            "SELECT row_num FROM mail_base WHERE sheet = ? AND row_num > 0",
+            (sheet,),
+        ).fetchall()
+        used_nums = {int(r["row_num"]) for r in num_rows}
+        max_num = max(used_nums, default=0)
+
         for row in rows:
             email = str(row.get("email") or "").strip()
             if not email:
@@ -887,22 +909,59 @@ def upsert_mail_base_rows(sheet: str, rows: list[dict]) -> dict[str, int]:
             note = str(row.get("note") or "").strip()
 
             if existing is None:
+                if row_num > 0 and row_num not in used_nums:
+                    assigned_num = row_num
+                else:
+                    assigned_num = max_num + 1
+                used_nums.add(assigned_num)
+                if assigned_num > max_num:
+                    max_num = assigned_num
                 conn.execute(
                     "INSERT INTO mail_base("
                     "sheet, email_key, row_num, email, mail_password, service_password, plan, "
                     "status, date_info, buyer, note, product_id, entry_hash, updated_at"
                     ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)",
-                    (sheet, ekey, row_num, email, mail_pw, svc_pw, plan, status, date_info, buyer, note, now),
+                    (sheet, ekey, assigned_num, email, mail_pw, svc_pw, plan, status, date_info, buyer, note, now),
                 )
                 stats["added"] += 1
+                stats["new_rows"].append({
+                    "row_num": assigned_num,
+                    "email": email,
+                    "mail_password": mail_pw,
+                    "service_password": svc_pw,
+                    "plan": plan,
+                    "status": status,
+                    "date_info": date_info,
+                    "buyer": buyer,
+                    "note": note,
+                })
+                if not stats["first_num"] or assigned_num < stats["first_num"]:
+                    stats["first_num"] = assigned_num
+                if assigned_num > stats["last_num"]:
+                    stats["last_num"] = assigned_num
+                continue
+
+            if only_new:
+                stats["dupes"] += 1
                 continue
 
             if is_sold_status(existing["status"]):
                 stats["kept_sold"] += 1
                 continue
 
-            final_num = row_num if row_num > 0 else int(existing["row_num"] or 0)
-            final_status = status if status else ""
+            existing_num = int(existing["row_num"] or 0)
+            if preserve_existing_status:
+                final_num = existing_num if existing_num > 0 else (row_num if row_num > 0 and row_num not in used_nums else max_num + 1)
+                final_status = status if status else (existing["status"] or "")
+            else:
+                final_num = row_num if (row_num > 0 and (row_num == existing_num or row_num not in used_nums)) else existing_num
+                final_status = status if status else ""
+            if final_num != existing_num and final_num > 0:
+                if existing_num in used_nums:
+                    used_nums.discard(existing_num)
+                used_nums.add(final_num)
+                if final_num > max_num:
+                    max_num = final_num
             final_plan = plan if plan else (existing["plan"] or "")
             final_date = date_info if date_info else (existing["date_info"] or "")
             final_buyer = buyer if buyer else (existing["buyer"] or "")
@@ -910,7 +969,7 @@ def upsert_mail_base_rows(sheet: str, rows: list[dict]) -> dict[str, int]:
             final_mpw = mail_pw if mail_pw else (existing["mail_password"] or "")
             final_spw = svc_pw if svc_pw else (existing["service_password"] or "")
             changed = (
-                final_num != int(existing["row_num"] or 0)
+                final_num != existing_num
                 or final_mpw != (existing["mail_password"] or "")
                 or final_spw != (existing["service_password"] or "")
                 or final_plan != (existing["plan"] or "")
@@ -931,6 +990,11 @@ def upsert_mail_base_rows(sheet: str, rows: list[dict]) -> dict[str, int]:
                     ),
                 )
                 stats["updated"] += 1
+            else:
+                stats["dupes"] += 1
+        stats["total_in_sheet"] = int(
+            conn.execute("SELECT COUNT(*) AS cnt FROM mail_base WHERE sheet = ?", (sheet,)).fetchone()["cnt"] or 0
+        )
     return stats
 
 
