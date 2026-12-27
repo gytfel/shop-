@@ -59,6 +59,7 @@ from shop.storage import (
     existing_hashes,
     existing_queued_hashes,
     get_order,
+    get_review,
     get_sheet_map,
     is_real_sold_status,
     is_sold_status,
@@ -68,20 +69,28 @@ from shop.storage import (
     list_mail_base,
     list_promos,
     list_recent_orders,
+    list_recent_reviews,
     low_stock_threshold,
     mail_base_count,
     mark_mail_base_synced,
+    ref_percent,
     remind_after_minutes,
     remove_delivery_items_by_hashes,
     reset_issued_history,
+    review_channel,
+    review_delay_minutes,
+    review_summary,
     save_promo,
     send_backup,
     set_delivery_text,
+    set_review_status,
     set_setting,
     set_sheet_map,
     set_user_unsub,
+    sources_stats,
     stars_enabled,
     stats_text,
+    sub_bonus_config,
     update_order_status,
     upsert_mail_base_rows,
     user_counts,
@@ -124,6 +133,8 @@ ADMIN_COMMANDS_TEXT = (
     "/orders — последние заказы и оплаты\n"
     "/order <code>номер</code> — подробности заказа\n"
     "/stats — выручка, воронка и топ товаров\n"
+    "/sources — источники трафика (UTM-метки и рефералы)\n"
+    "/reviews — отзывы покупателей и публикация в канал\n"
     "/accounts — аккаунты (логин/пароль) и загрузка таблиц .ods/.xlsx/.csv\n"
     "/base — база почт и ИИ (выгрузить обновлённый .ods, привязать листы к товарам)\n"
     "/template — скачать шаблон Excel (.xlsx) для аккаунтов\n"
@@ -132,6 +143,9 @@ ADMIN_COMMANDS_TEXT = (
     "/file <code>id</code> — прикрепить общий файл к товару\n"
     "/refund <code>номер</code> — отметить возврат\n"
     "/promo — промокоды и скидки\n"
+    "/refset <code>%</code> — процент реферального промокода (или <code>off</code>)\n"
+    "/reviewchan <code>@канал</code> — канал отзывов и пауза (<code>delay мин</code>)\n"
+    "/subbonus <code>@канал 10%</code> — промокод за подписку на канал (или <code>off</code>)\n"
     "/broadcast — рассылка пользователям бота\n"
     "/backup — скачать резервную копию SQLite-базы и ключей\n"
     "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
@@ -254,6 +268,100 @@ def _render_accounts_text(catalog: dict) -> str:
     )[:3950]
 
 
+def _render_sources_text() -> str:
+    rows = sources_stats(15)
+    lines = ["📈 <b>Источники трафика (UTM и рефералы)</b>\n"]
+    if rows:
+        for r in rows:
+            sums = [
+                s for s in (
+                    f"{r['rub']} {PAY_SIGN}" if r["rub"] or not r["stars"] else "",
+                    f"{r['stars']} ⭐" if r["stars"] else "",
+                )
+                if s
+            ]
+            lines.append(
+                f"• <b>{html.escape(r['source'])}</b> — зашли: {r['users']} · купили: {r['buyers']} "
+                f"({r['orders']} зак.) · {' + '.join(sums)}"
+            )
+    else:
+        lines.append("Переходов по UTM-меткам и реферальным ссылкам пока не было.")
+    bot_uname = STATE.get("username") or ""
+    if bot_uname:
+        lines.append(
+            "\n<b>Готовые шаблоны ссылок для рекламы:</b>\n"
+            f"• <code>https://t.me/{html.escape(bot_uname)}?start=src_channel</code>\n"
+            f"• <code>https://t.me/{html.escape(bot_uname)}?start=src_ads</code>\n"
+            "<i>Вместо channel/ads можно писать любую метку из латиницы, цифр, «_» и «-».</i>"
+        )
+    return "\n".join(lines)[:3950]
+
+
+def _render_reviews_view(from_panel: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    summary = review_summary()
+    recent = list_recent_reviews(8)
+    chan = review_channel()
+    delay = review_delay_minutes()
+    lines = [
+        "⭐ <b>Отзывы покупателей</b>\n",
+        f"Всего: <b>{summary['count']}</b> · Средняя оценка: <b>{summary['avg']}/5</b> · В канале: <b>{summary['published']}</b>",
+        f"Канал: {html.escape(chan) if chan else 'не задан (<code>/reviewchan @канал</code>)'}",
+        f"Запрос после оплаты: {f'через {delay} мин.' if delay > 0 else 'выкл'}\n",
+    ]
+    pub_btns = []
+    if recent:
+        for r in recent:
+            badge = "📢" if r["published"] else ("🙈" if r["hidden"] else "🆕")
+            dt = time.strftime("%d.%m", time.localtime(r["created"]))
+            comm = f" — «{html.escape(r['comment'][:80])}{'…' if len(r['comment']) > 80 else ''}»" if r["comment"] else ""
+            lines.append(
+                f"{badge} #{r['id']} · {'⭐' * r['rating']} · {html.escape(r['author'] or 'Покупатель')} "
+                f"({html.escape(r['items_text'][:35])}) · {dt}{comm}"
+            )
+            if not r["published"] and not r["hidden"] and len(pub_btns) < 3:
+                cb_act = "publist" if from_panel else "pub"
+                pub_btns.append(InlineKeyboardButton(text=f"📢 Опубликовать #{r['id']}", callback_data=f"admrev:{cb_act}:{r['id']}"))
+    else:
+        lines.append("Отзывов пока нет.")
+
+    kb_rows = []
+    if pub_btns:
+        kb_rows.append(pub_btns)
+    if from_panel:
+        kb_rows.append([
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:reviews"),
+            InlineKeyboardButton(text="← Маркетинг", callback_data="adm:marketing"),
+        ])
+    return "\n".join(lines)[:3950], InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+def _render_marketing_text() -> str:
+    pct = ref_percent()
+    sub = sub_bonus_config()
+    sub_lbl = f"-{sub['value']}%" if sub["kind"] == "pct" else f"-{sub['value']} {PAY_SIGN}"
+    sub_s = f"{html.escape(sub['channel'])} ({sub_lbl})" if sub["channel"] else "не настроен"
+    ref_s = f"{pct}% от заказа друга" if pct > 0 else "выкл"
+    chan = review_channel()
+    delay = review_delay_minutes()
+    delay_s = f"{delay} мин." if delay > 0 else "выкл"
+    rev = review_summary()
+    srcs = sources_stats(15)
+    return (
+        "📣 <b>Маркетинг и удержание</b>\n\n"
+        f"👥 Реферальный промокод: <b>{ref_s}</b>\n"
+        f"🎁 Бонус за подписку: <b>{sub_s}</b>\n"
+        f"⭐ Отзывы: <b>{rev['count']}</b> (ср. {rev['avg']}/5) · канал: {html.escape(chan) if chan else 'не задан'} · "
+        f"запрос: {delay_s}\n"
+        f"📈 Источников трафика: <b>{len(srcs)}</b>\n\n"
+        "<b>Команды настройки:</b>\n"
+        "• <code>/refset 5</code> — % реферального промокода (или <code>off</code>)\n"
+        "• <code>/subbonus @канал 10%</code> — скидка за подписку (или <code>off</code>)\n"
+        "• <code>/reviewchan @канал</code> — канал для отзывов\n"
+        "• <code>/reviewchan delay 120</code> — пауза запроса отзыва в минутах\n"
+        "• /sources — аналитика по UTM-меткам · /reviews — отзывы"
+    )
+
+
 def _render_settings_text() -> str:
     dash = admin_dashboard_summary()
     gateways = [
@@ -262,6 +370,8 @@ def _render_settings_text() -> str:
     st_stars = f"включены (1 ⭐ = {current_stars_rate():g} {PAY_SIGN})" if stars_enabled() else "выключены"
     ls = low_stock_threshold()
     rm = remind_after_minutes()
+    rp = ref_percent()
+    rd = review_delay_minutes()
     uptime = _fmt_uptime(time.time() - float(STATE.get("started_at") or time.time()))
     ram_s = f" · RAM: {dash['ram_mb']} МБ" if dash.get("ram_mb") is not None else ""
     return (
@@ -270,7 +380,8 @@ def _render_settings_text() -> str:
         f"🔔 Вебхуки: {'включены' if WEBHOOK_ON else 'выкл (опрос раз в 20 с)'}\n"
         f"⭐ Telegram Stars: {st_stars}\n"
         f"⚠️ Малый остаток: {f'≤ {ls} шт.' if ls > 0 else 'выкл'}\n"
-        f"⏰ Напоминание о неоплате: {f'через {rm} мин.' if rm > 0 else 'выкл'}\n\n"
+        f"⏰ Напоминание о неоплате: {f'через {rm} мин.' if rm > 0 else 'выкл'}\n"
+        f"👥 Рефералы: {f'{rp}%' if rp > 0 else 'выкл'} · 💬 Отзывы: {f'через {rd} мин.' if rd > 0 else 'выкл'}\n\n"
         f"🖥 Аптайм: {uptime} · База: {_fmt_size(dash['db_bytes'])}{ram_s}\n\n"
         "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · <code>/webhooks</code>"
     )
@@ -313,12 +424,15 @@ def _admin_home_view(catalog: dict) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos"),
         ],
         [
+            InlineKeyboardButton(text="📣 Маркетинг", callback_data="adm:marketing"),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="adm:settings"),
+        ],
+        [
             InlineKeyboardButton(text="🗄 Бэкап", callback_data="adm:backup"),
+            InlineKeyboardButton(text="📖 Все команды", callback_data="adm:help"),
         ],
         [
             InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:home"),
-            InlineKeyboardButton(text="📖 Все команды", callback_data="adm:help"),
         ],
     ])
     return text, kb
@@ -519,6 +633,36 @@ async def admin_panel_callback(call: CallbackQuery, bot: Bot) -> None:
         await _safe_edit_admin(call, _render_promos_text(), kb)
         return
 
+    if action == "marketing":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📈 Источники (UTM)", callback_data="adm:sources"),
+                InlineKeyboardButton(text="⭐ Отзывы", callback_data="adm:reviews"),
+            ],
+            [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:marketing"),
+                InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+            ],
+        ])
+        await call.answer()
+        await _safe_edit_admin(call, _render_marketing_text(), kb)
+        return
+
+    if action == "sources":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:sources"),
+            InlineKeyboardButton(text="← Маркетинг", callback_data="adm:marketing"),
+        ]])
+        await call.answer()
+        await _safe_edit_admin(call, _render_sources_text(), kb)
+        return
+
+    if action == "reviews":
+        text, kb = _render_reviews_view(from_panel=True)
+        await call.answer()
+        await _safe_edit_admin(call, text, kb)
+        return
+
     if action in ("settings", "toggle_stars"):
         if action == "toggle_stars":
             new_state = not stars_enabled()
@@ -565,6 +709,238 @@ async def order_details(message: Message, command: CommandObject) -> None:
         await message.answer("Формат: <code>/order номер</code>. Список заказов: /orders")
         return
     await message.answer(_render_order_details_text(o))
+
+
+def _normalize_channel_target(raw: str) -> str | None:
+    s = (raw or "").strip()
+    m = re.fullmatch(r"https?://t\.me/([A-Za-z][A-Za-z0-9_]{3,})", s)
+    if m:
+        return "@" + m.group(1)
+    if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,}", s):
+        return s
+    if re.fullmatch(r"-?\d{5,20}", s):
+        return s
+    return None
+
+
+@router.message(Command("sources"))
+async def cmd_sources(message: Message) -> None:
+    await message.answer(_render_sources_text())
+
+
+@router.message(Command("reviews"))
+async def cmd_reviews(message: Message) -> None:
+    text, kb = _render_reviews_view(from_panel=False)
+    await message.answer(text, reply_markup=kb if kb.inline_keyboard else None)
+
+
+@router.message(Command("refset"))
+async def cmd_refset(message: Message, command: CommandObject) -> None:
+    arg = (command.args or "").strip().lower().rstrip("%")
+    if not arg:
+        cur = ref_percent()
+        st = f"<b>{cur}%</b> от оплаченного заказа друга (персональный промокод)" if cur > 0 else "<b>выключена</b>"
+        await message.answer(
+            f"👥 Реферальная программа: {st}\n\n"
+            "Изменить процент (1–50%): <code>/refset 5</code>\n"
+            "Отключить: <code>/refset off</code>"
+        )
+        return
+    if arg in ("off", "0", "выкл"):
+        set_setting("ref_pct", 0)
+        await message.answer("Реферальная программа отключена (выданные ранее промокоды продолжают действовать).")
+        return
+    if not arg.isdigit() or not 1 <= int(arg) <= 50:
+        await message.answer("Укажите целое число от 1 до 50 (или <code>off</code>), например: <code>/refset 5</code>")
+        return
+    val = int(arg)
+    set_setting("ref_pct", val)
+    await message.answer(f"✅ Реферальный бонус сохранён: <b>{val}%</b> от оплаченного заказа друга.")
+
+
+async def _set_review_delay(message: Message, raw: str) -> None:
+    arg = (raw or "").strip().lower()
+    if arg in ("off", "0", "выкл"):
+        set_setting("review_delay_min", 0)
+        await message.answer("Автоматические запросы отзывов отключены.")
+        return
+    if not arg.isdigit() or not 1 <= int(arg) <= 2880:
+        await message.answer("Укажите паузу в минутах (от 1 до 2880) или <code>off</code>, например: <code>/reviewchan delay 120</code>")
+        return
+    mins = int(arg)
+    set_setting("review_delay_min", mins)
+    await message.answer(f"✅ Запрос отзыва будет отправляться через <b>{mins} мин.</b> после оплаты.")
+
+
+@router.message(Command("reviewdelay"))
+async def cmd_reviewdelay(message: Message, command: CommandObject) -> None:
+    arg = (command.args or "").strip()
+    if not arg:
+        cur = review_delay_minutes()
+        st = f"через <b>{cur} мин.</b> после оплаты" if cur > 0 else "<b>выключены</b>"
+        await message.answer(
+            f"💬 Запросы отзывов: {st}\n\n"
+            "Изменить: <code>/reviewdelay 120</code> · Выключить: <code>/reviewdelay off</code>"
+        )
+        return
+    await _set_review_delay(message, arg)
+
+
+@router.message(Command("reviewchan"))
+async def cmd_reviewchan(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    if not raw:
+        chan = review_channel()
+        delay = review_delay_minutes()
+        await message.answer(
+            "⭐ <b>Настройки отзывов</b>\n\n"
+            f"Канал для публикации: <b>{html.escape(chan) if chan else 'не задан'}</b>\n"
+            f"Запрос после оплаты: <b>{f'через {delay} мин.' if delay > 0 else 'выкл'}</b>\n\n"
+            "Указать канал: <code>/reviewchan @my_reviews</code> (или ID <code>-100...</code>)\n"
+            "Убрать канал: <code>/reviewchan off</code>\n"
+            "Изменить паузу: <code>/reviewchan delay 120</code> (или <code>/reviewchan delay off</code>)"
+        )
+        return
+    parts = raw.split()
+    if parts[0].lower() in ("delay", "пауза"):
+        if len(parts) < 2:
+            await message.answer("Формат: <code>/reviewchan delay 120</code> (минут) или <code>/reviewchan delay off</code>")
+            return
+        await _set_review_delay(message, parts[1])
+        return
+    if parts[0].lower() in ("off", "выкл", "none", "del"):
+        set_setting("review_channel", "")
+        await message.answer("Канал для публикации отзывов отключён (сами отзывы по-прежнему сохраняются в /reviews).")
+        return
+    target = _normalize_channel_target(parts[0])
+    if not target:
+        await message.answer(
+            "Укажите публичный канал (<code>@username</code> / ссылка <code>https://t.me/...</code>) "
+            "или числовой ID канала (<code>-100...</code>)."
+        )
+        return
+    set_setting("review_channel", target)
+    await message.answer(
+        f"✅ Канал отзывов сохранён: <code>{html.escape(target)}</code>.\n\n"
+        "Добавьте бота в администраторы этого канала с правом публикации сообщений — тогда кнопка "
+        "«📢 Опубликовать в канал» под отзывами сможет отправлять их туда."
+    )
+
+
+@router.message(Command("subbonus"))
+async def cmd_subbonus(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    if not raw:
+        cfg = sub_bonus_config()
+        if cfg["channel"]:
+            lbl = f"-{cfg['value']}%" if cfg["kind"] == "pct" else f"-{cfg['value']} {PAY_SIGN}"
+            link_s = f"\nСсылка: {html.escape(cfg['link'])}" if cfg["link"] else ""
+            st = f"<b>включён</b> · канал: <code>{html.escape(cfg['channel'])}</code> · скидка: <b>{lbl}</b>{link_s}"
+        else:
+            st = "<b>не настроен</b>"
+        await message.answer(
+            f"🎁 <b>Бонус за подписку на канал</b>\nСтатус: {st}\n\n"
+            "Включить (публичный канал):\n<code>/subbonus @my_channel 10%</code>\n"
+            "Скидка в рублях:\n<code>/subbonus @my_channel 100</code>\n"
+            "Закрытый канал (ID + инвайт-ссылка):\n<code>/subbonus -1001234567890 10% https://t.me/+Invite</code>\n"
+            "Отключить: <code>/subbonus off</code>"
+        )
+        return
+    parts = raw.split()
+    if parts[0].lower() in ("off", "выкл", "none", "del"):
+        set_setting("sub_bonus", {"channel": "", "link": "", "kind": "pct", "value": 10})
+        await message.answer("Бонус за подписку на канал отключён.")
+        return
+    target = _normalize_channel_target(parts[0])
+    if not target:
+        await message.answer("Первый аргумент должен быть каналом: <code>@username</code>, ссылка <code>https://t.me/...</code> или ID <code>-100...</code>.")
+        return
+    kind, val = "pct", 10
+    if len(parts) >= 2:
+        spec = parts[1].strip().replace("₽", "").replace("р", "")
+        if spec.endswith("%") and spec[:-1].isdigit() and 1 <= int(spec[:-1]) <= 90:
+            kind, val = "pct", int(spec[:-1])
+        elif spec.isdigit() and 1 <= int(spec) <= 100000:
+            kind, val = "fix", int(spec)
+        else:
+            await message.answer("Укажите скидку как <code>10%</code> (1–90%) или число в рублях, например <code>100</code>.")
+            return
+    link = ""
+    if len(parts) >= 3:
+        if parts[2].startswith(("https://", "http://", "tg://")):
+            link = parts[2]
+        else:
+            await message.answer("Ссылка на канал должна начинаться с <code>https://t.me/...</code>.")
+            return
+    elif target.startswith("@"):
+        link = f"https://t.me/{target[1:]}"
+    set_setting("sub_bonus", {"channel": target, "link": link, "kind": kind, "value": val})
+    lbl = f"-{val}%" if kind == "pct" else f"-{val} {PAY_SIGN}"
+    await message.answer(
+        f"✅ Бонус за подписку настроен!\n"
+        f"Канал: <code>{html.escape(target)}</code> · Скидка: <b>{lbl}</b>"
+        + (f"\nКнопка-ссылка: {html.escape(link)}" if link else "")
+        + "\n\nВажно: добавьте бота в администраторы канала, чтобы он мог проверять подписку покупателей."
+    )
+
+
+@router.callback_query(F.data.startswith("admrev:"))
+async def admin_review_callback(call: CallbackQuery, bot: Bot) -> None:
+    parts = call.data.split(":", 2)
+    if len(parts) != 3 or not parts[2].isdigit():
+        await call.answer()
+        return
+    act, rid = parts[1], int(parts[2])
+    rev = get_review(rid)
+    if not rev:
+        await call.answer("Отзыв не найден.", show_alert=True)
+        return
+    if act in ("pub", "publist"):
+        if rev["published"]:
+            await call.answer("Этот отзыв уже опубликован.", show_alert=True)
+            return
+        chan = review_channel()
+        if not chan:
+            await call.answer("Сначала задайте канал командой /reviewchan @канал", show_alert=True)
+            return
+        stars = "⭐" * rev["rating"]
+        author = html.escape(rev["author"] or "Покупатель")
+        items = html.escape(rev["items_text"] or "Покупка")
+        body = f"\n\n«{html.escape(rev['comment'])}»" if rev.get("comment") else ""
+        bot_uname = STATE.get("username") or ""
+        footer = f"\n\n🛍 Магазин: @{html.escape(bot_uname)}" if bot_uname else ""
+        post_text = f"{stars} <b>Новый отзыв</b>\n\n👤 {author}\n📦 {items}{body}{footer}"
+        try:
+            await bot.send_message(chan, post_text)
+        except Exception as e:
+            logging.exception("Не удалось опубликовать отзыв #%s в %s", rid, chan)
+            await call.answer(
+                f"Не удалось отправить в {chan} (добавьте бота в админы канала): {str(e)[:120]}",
+                show_alert=True,
+            )
+            return
+        set_review_status(rid, published=True, hidden=False)
+        await call.answer("📢 Опубликовано в канал!")
+        if act == "publist":
+            text, kb = _render_reviews_view(from_panel=True)
+            await _safe_edit_admin(call, text, kb)
+        else:
+            try:
+                cur_text = call.message.html_text if hasattr(call.message, "html_text") else html.escape(call.message.text or "")
+                await call.message.edit_text(f"{cur_text}\n\n📢 <b>Опубликовано в {html.escape(chan)}</b>")
+            except Exception:
+                pass
+        return
+    if act == "hide":
+        set_review_status(rid, hidden=True)
+        await call.answer("Отзыв скрыт.")
+        try:
+            cur_text = call.message.html_text if hasattr(call.message, "html_text") else html.escape(call.message.text or "")
+            await call.message.edit_text(f"{cur_text}\n\n🙈 <i>Отзыв скрыт</i>")
+        except Exception:
+            pass
+        return
+    await call.answer()
 
 
 @router.message(Command("starsrate"))
