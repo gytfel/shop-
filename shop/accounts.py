@@ -21,6 +21,7 @@ from shop.storage import (
     active_reserved_counts,
     all_raw_stocks,
     insert_delivery_items,
+    is_real_sold_status,
     is_sold_status,
     set_order_reserved_until,
     stock_count,
@@ -729,6 +730,7 @@ def build_mail_base_ods(
         cell_style("cd_ctr_0", "#ffffff", "#0f172a", "center"),
         cell_style("cd_ctr_1", "#f8fafc", "#0f172a", "center"),
         cell_style("cd_sold", "#fee2e2", "#991b1b", "center", True, "#fca5a5"),
+        cell_style("cd_paused", "#fef3c7", "#92400e", "center", True, "#fcd34d"),
         cell_style("cd_avail", "#dcfce7", "#166534", "center", True, "#86efac"),
     ]
 
@@ -742,8 +744,10 @@ def build_mail_base_ods(
         )
 
     def status_style(val: str, base_ctr: str) -> str:
-        if is_sold_status(val):
+        if is_real_sold_status(val):
             return "cd_sold"
+        if is_sold_status(val):
+            return "cd_paused"
         if val.strip().lower() == "в наличии":
             return "cd_avail"
         return base_ctr
@@ -796,7 +800,7 @@ def build_mail_base_ods(
             if not sv:
                 sv = str(manual_svc.get(svc) or "")
             svc_vals.append(sv)
-            if srow and is_sold_status(srow.get("status", "")):
+            if srow and is_real_sold_status(srow.get("status", "")):
                 any_sold = True
                 if srow.get("buyer"):
                     sold_summaries.append(f"{svc}: {srow['buyer']}")
