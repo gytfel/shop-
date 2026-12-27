@@ -475,6 +475,28 @@ def sub_bonus_config() -> dict:
     }
 
 
+DEFAULT_SUPPORT_CONTACT = "@gytfelsupport"
+
+
+def support_contact() -> tuple[str, str]:
+    """Возвращает (подпись, url) аккаунта поддержки или ('', ''), если включён встроенный чат с ботом."""
+    raw = get_setting("support_contact", None)
+    val = DEFAULT_SUPPORT_CONTACT if raw is None else str(raw or "").strip()
+    if not val:
+        return "", ""
+    if val.startswith("@"):
+        uname = val[1:].strip()
+        return (f"@{uname}", f"https://t.me/{uname}") if uname else ("", "")
+    lower = val.lower()
+    if lower.startswith(("https://t.me/", "http://t.me/")):
+        slug = val.split("t.me/", 1)[1].strip("/").split("?", 1)[0]
+        label = f"@{slug}" if slug and not slug.startswith("+") and "/" not in slug else val
+        return label, val
+    if lower.startswith(("https://", "http://", "tg://")):
+        return val, val
+    return f"@{val}", f"https://t.me/{val}"
+
+
 def get_sheet_map() -> dict[str, str]:
     raw = get_setting("sheet_map", {})
     if not isinstance(raw, dict):
