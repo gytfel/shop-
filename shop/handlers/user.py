@@ -39,6 +39,7 @@ from shop.storage import (
     set_user_source,
     set_user_unsub,
     sub_bonus_config,
+    support_contact,
     touch_user,
     update_order_status,
 )
@@ -458,6 +459,19 @@ async def review_comment_received(message: Message, state: FSMContext, bot: Bot)
 @router.message(Command("support"))
 async def support_start(message: Message, state: FSMContext) -> None:
     touch_user(message.from_user)
+    sup_label, sup_url = support_contact()
+    if sup_url:
+        await state.clear()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="💬 Написать в поддержку", url=sup_url),
+        ]])
+        await message.answer(
+            "💬 <b>Поддержка магазина</b>\n\n"
+            f"По вопросам заказов, оплаты или товаров напишите напрямую на наш аккаунт поддержки: "
+            f"<b>{html.escape(sup_label)}</b>",
+            reply_markup=kb,
+        )
+        return
     await state.set_state(Support.msg)
     await message.answer("Напишите ваш вопрос или приложите скриншот/файл одним сообщением, мы ответим сюда. Отмена: /cancel")
 
