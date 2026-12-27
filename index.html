@@ -520,7 +520,7 @@ const cart = (() => {                 // id товара -> количество
   return out;
 })();
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
-let cabTab = "buys", subtab = "access", mine = null;
+let cabTab = "buys", subtab = "access", mine = null, cabMarketing = null;
 let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
 
 function el(tag, props = {}, ...children) {
@@ -1003,8 +1003,15 @@ async function loadCabinet() {
   $("who").textContent = u ? (u.username ? `@${u.username}` : u.first_name || "") : "";
   if (catalog.api_url) {
     if (mine === null) $("cabBody").replaceChildren(el("div", { className: "panel" }, el("p", { textContent: "Загрузка заказов…", style: "margin:0" })));
-    try { mine = (await api("/api/my", {})).orders; } catch (e) { mine = []; }
-  } else mine = null;
+    try {
+      const resp = await api("/api/my", {});
+      mine = resp.orders || [];
+      cabMarketing = resp.marketing || null;
+    } catch (e) { mine = []; }
+  } else {
+    mine = null;
+    cabMarketing = null;
+  }
   renderCabinet();
 }
 
@@ -1026,12 +1033,64 @@ function resendBtn(o) {
 }
 
 function renderCabinet() {
-  const tabs = [["buys", "Покупки"], ["support", "Поддержка"]];
+  const tabs = [["buys", "Покупки"], ["bonus", "Бонусы"], ["support", "Поддержка"]];
   $("cabPills").replaceChildren(...tabs.map(([key, label]) =>
     el("button", { className: key === cabTab ? "on" : "", textContent: label, onclick: () => { cabTab = key; renderCabinet(); } })));
   const box = $("cabBody");
   if (cabTab === "support") {
     box.replaceChildren(panel("Нужна помощь?", "Не пришёл товар или вопрос по оплате? Напишите нам, ответим в чате с ботом.", "Написать в поддержку", () => openBot("support")));
+    return;
+  }
+  if (cabTab === "bonus") {
+    if (!cabMarketing) {
+      box.replaceChildren(panel("Бонусы и рефералы", "Приглашайте друзей и забирайте персональные скидки в чате с ботом.", "Открыть бонусы в боте", () => openBot("ref")));
+      return;
+    }
+    const cards = [];
+    const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
+    const refLink = cabMarketing.ref_link || (catalog.bot_username && u && u.id ? `https://t.me/${catalog.bot_username}?start=ref_${u.id}` : "");
+    if (cabMarketing.ref_pct > 0 && refLink) {
+      const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent("Загляни в этот магазин 👇")}`;
+      cards.push(el("div", { className: "order" },
+        el("div", { className: "ttl", textContent: `👥 Пригласите друга — бонус ${cabMarketing.ref_pct}%` }),
+        el("div", { className: "meta", textContent: `Приглашено: ${cabMarketing.referrals || 0} · Купили: ${cabMarketing.referral_buyers || 0}` }),
+        el("div", { className: "meta", textContent: `За каждый оплаченный заказ друга вы получите личный промокод на ${cabMarketing.ref_pct}% от суммы заказа.` }),
+        el("code", { textContent: refLink }),
+        el("div", { className: "order-actions" },
+          copyBtn(refLink, "📋 Копировать ссылку"),
+          el("button", { className: "primary", textContent: "Поделиться", onclick: () => { if (tg) tg.openTelegramLink(shareUrl); else window.open(shareUrl); } }))));
+    }
+    const sub = cabMarketing.sub_bonus;
+    if (sub && sub.enabled && !sub.claimed) {
+      cards.push(el("div", { className: "order" },
+        el("div", { className: "ttl", textContent: `🎁 Скидка ${sub.label} за подписку` }),
+        el("div", { className: "meta", textContent: "Подпишитесь на наш канал и подтвердите подписку в боте — сразу получите персональный промокод." }),
+        el("button", { className: "primary", textContent: "Забрать промокод", onclick: () => openBot("bonus") })));
+    }
+    const promos = cabMarketing.promos || [];
+    if (promos.length) {
+      const srcNames = { ref: "За приглашённого друга", sub: "За подписку на канал" };
+      for (const p of promos) {
+        const exp = p.expires ? ` · до ${new Date(p.expires * 1000).toLocaleDateString("ru-RU")}` : "";
+        const actions = [copyBtn(p.code, "📋 Копировать код")];
+        if (count() > 0 && !viaMenu) {
+          actions.push(el("button", { className: "primary", textContent: "В корзину", onclick: () => {
+            $("promoInput").value = p.code;
+            applyPromoCode(p.code);
+            showCart(true);
+          } }));
+        }
+        cards.push(el("div", { className: "order" },
+          el("div", { className: "ttl", textContent: `🎟 ${p.code} (${p.label})` }),
+          el("div", { className: "meta", textContent: `${srcNames[p.source] || "Персональный промокод"}${exp}` }),
+          el("div", { className: "order-actions" }, ...actions)));
+      }
+    } else if (cards.length) {
+      cards.push(el("div", { className: "order" },
+        el("div", { className: "ttl", textContent: "🎟 Ваши промокоды" }),
+        el("div", { className: "meta", textContent: "Активных кодов пока нет — они появятся здесь сразу после начисления." })));
+    }
+    box.replaceChildren(...(cards.length ? cards : [panel("Бонусов пока нет", "Следите за акциями в магазине.", "Перейти к витрине →", () => setTab("shop"))]));
     return;
   }
   if (mine === null) {
