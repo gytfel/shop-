@@ -91,6 +91,7 @@ from shop.storage import (
     stars_enabled,
     stats_text,
     sub_bonus_config,
+    support_contact,
     update_order_status,
     upsert_mail_base_rows,
     user_counts,
@@ -151,6 +152,7 @@ ADMIN_COMMANDS_TEXT = (
     "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
     "/lowstock <code>число</code> — порог предупреждения о малом остатке (или <code>off</code>)\n"
     "/remind <code>мин</code> — напоминание о неоплаченном заказе (или <code>off</code>)\n"
+    "/supportset <code>@ник</code> — аккаунт поддержки (или <code>off</code> для чата в боте)\n"
     "/webhooks — адреса для мгновенного подтверждения оплаты\n"
     "/add — добавить товар\n"
     "/price <code>id цена</code> — изменить цену\n"
@@ -372,6 +374,8 @@ def _render_settings_text() -> str:
     rm = remind_after_minutes()
     rp = ref_percent()
     rd = review_delay_minutes()
+    sup_label, sup_url = support_contact()
+    sup_s = html.escape(sup_label) if sup_url else "чат с ботом"
     uptime = _fmt_uptime(time.time() - float(STATE.get("started_at") or time.time()))
     ram_s = f" · RAM: {dash['ram_mb']} МБ" if dash.get("ram_mb") is not None else ""
     return (
@@ -381,9 +385,10 @@ def _render_settings_text() -> str:
         f"⭐ Telegram Stars: {st_stars}\n"
         f"⚠️ Малый остаток: {f'≤ {ls} шт.' if ls > 0 else 'выкл'}\n"
         f"⏰ Напоминание о неоплате: {f'через {rm} мин.' if rm > 0 else 'выкл'}\n"
-        f"👥 Рефералы: {f'{rp}%' if rp > 0 else 'выкл'} · 💬 Отзывы: {f'через {rd} мин.' if rd > 0 else 'выкл'}\n\n"
+        f"💬 Поддержка: {sup_s}\n"
+        f"👥 Рефералы: {f'{rp}%' if rp > 0 else 'выкл'} · ⭐ Отзывы: {f'через {rd} мин.' if rd > 0 else 'выкл'}\n\n"
         f"🖥 Аптайм: {uptime} · База: {_fmt_size(dash['db_bytes'])}{ram_s}\n\n"
-        "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · <code>/webhooks</code>"
+        "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · <code>/supportset</code> · <code>/webhooks</code>"
     )
 
 
@@ -941,6 +946,45 @@ async def admin_review_callback(call: CallbackQuery, bot: Bot) -> None:
             pass
         return
     await call.answer()
+
+
+@router.message(Command("supportset"))
+async def cmd_supportset(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    if not raw:
+        label, url = support_contact()
+        st = f"<b>{html.escape(label)}</b> ({html.escape(url)})" if url else "<b>чат внутри бота</b>"
+        await message.answer(
+            f"💬 <b>Аккаунт поддержки:</b> {st}\n\n"
+            "Указать аккаунт: <code>/supportset @gytfelsupport</code>\n"
+            "Или ссылкой: <code>/supportset https://t.me/gytfelsupport</code>\n"
+            "Вернуть сообщения в бота: <code>/supportset off</code>"
+        )
+        return
+    if raw.lower() in ("off", "выкл", "none", "del", "bot", "бот"):
+        set_setting("support_contact", "")
+        await message.answer("✅ Кнопка поддержки переключена обратно на сообщения в чате с ботом.")
+        return
+    val = raw.split()[0]
+    m_url = re.fullmatch(r"https?://t\.me/([A-Za-z][A-Za-z0-9_]{3,})", val)
+    if m_url:
+        saved = "@" + m_url.group(1)
+    elif re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,}", val):
+        saved = val
+    elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", val):
+        saved = "@" + val
+    elif val.lower().startswith(("https://", "http://", "tg://")):
+        saved = val
+    else:
+        await message.answer("Укажите корректный ник (<code>@username</code>) или ссылку <code>https://t.me/...</code>.")
+        return
+    set_setting("support_contact", saved)
+    label, url = support_contact()
+    await message.answer(
+        f"✅ Аккаунт поддержки обновлён: <b>{html.escape(label)}</b>\n"
+        f"Ссылка: {html.escape(url)}\n\n"
+        "Кнопки в мини-приложении и команда /support теперь ведут на него."
+    )
 
 
 @router.message(Command("starsrate"))
