@@ -53,6 +53,7 @@ from shop.storage import (
     clear_delivery_files,
     clear_mail_base_sync_links,
     clear_product_keys,
+    collect_system_health,
     current_stars_rate,
     delete_delivery_product,
     delete_promo,
@@ -64,6 +65,7 @@ from shop.storage import (
     is_real_sold_status,
     is_sold_status,
     issued_count,
+    last_db_maintenance,
     list_delivery_items,
     list_delivery_summary,
     list_mail_base,
@@ -72,6 +74,7 @@ from shop.storage import (
     list_recent_reviews,
     low_stock_threshold,
     mail_base_count,
+    maintenance_state,
     mark_mail_base_synced,
     ref_percent,
     remind_after_minutes,
@@ -80,9 +83,11 @@ from shop.storage import (
     review_channel,
     review_delay_minutes,
     review_summary,
+    run_db_maintenance,
     save_promo,
     send_backup,
     set_delivery_text,
+    set_maintenance,
     set_review_status,
     set_setting,
     set_sheet_map,
@@ -153,6 +158,7 @@ ADMIN_COMMANDS_TEXT = (
     "/lowstock <code>число</code> — порог предупреждения о малом остатке (или <code>off</code>)\n"
     "/remind <code>мин</code> — напоминание о неоплаченном заказе (или <code>off</code>)\n"
     "/supportset <code>@ник</code> — аккаунт поддержки (или <code>off</code> для чата в боте)\n"
+    "/maintenance <code>on/off [причина]</code> — режим техработ (временно закрыть заказы)\n"
     "/webhooks — адреса для мгновенного подтверждения оплаты\n"
     "/add — добавить товар\n"
     "/price <code>id цена</code> — изменить цену\n"
@@ -376,8 +382,34 @@ def _render_settings_text() -> str:
     rd = review_delay_minutes()
     sup_label, sup_url = support_contact()
     sup_s = html.escape(sup_label) if sup_url else "чат с ботом"
+    maint = maintenance_state()
+    maint_s = (
+        f"<b>ВКЛЮЧЕНЫ</b>" + (f" ({html.escape(maint['reason'])})" if maint["reason"] else "")
+        if maint["on"] else "выкл"
+    )
     uptime = _fmt_uptime(time.time() - float(STATE.get("started_at") or time.time()))
     ram_s = f" · RAM: {dash['ram_mb']} МБ" if dash.get("ram_mb") is not None else ""
+    health_lines = []
+    h = STATE.get("health")
+    if isinstance(h, dict):
+        d = h.get("disk") or {}
+        disk_s = (
+            f"{d['free_mb']} МБ ({d['free_pct']}%)"
+            if d.get("free_mb") is not None else "н/д"
+        )
+        db_ok = "✅" if (h.get("db") or {}).get("ok") else "⚠️"
+        api_ok = "✅" if (h.get("api") or {}).get("ok") else "⚠️"
+        health_lines.append(f"🩺 Watchdog: диск {disk_s} · БД {db_ok} · API {api_ok}")
+        if h.get("issues"):
+            health_lines.append("⚠️ Проблемы: " + "; ".join(html.escape(v) for v in h["issues"].values()))
+    lm = last_db_maintenance()
+    if lm and lm.get("ts"):
+        ago = _fmt_uptime(time.time() - float(lm["ts"]))
+        health_lines.append(
+            f"🧹 Уборка БД ({ago} назад): −{lm.get('orders_pruned', 0)} зак., "
+            f"−{lm.get('promos_pruned', 0)} пром."
+        )
+    extra_health = ("\n" + "\n".join(health_lines)) if health_lines else ""
     return (
         "⚙️ <b>Настройки и состояние бота</b>\n\n"
         f"💳 Оплата: {', '.join(gateways) or 'не настроена (ручной режим)'}\n"
@@ -386,9 +418,11 @@ def _render_settings_text() -> str:
         f"⚠️ Малый остаток: {f'≤ {ls} шт.' if ls > 0 else 'выкл'}\n"
         f"⏰ Напоминание о неоплате: {f'через {rm} мин.' if rm > 0 else 'выкл'}\n"
         f"💬 Поддержка: {sup_s}\n"
+        f"🔧 Техработы: {maint_s}\n"
         f"👥 Рефералы: {f'{rp}%' if rp > 0 else 'выкл'} · ⭐ Отзывы: {f'через {rd} мин.' if rd > 0 else 'выкл'}\n\n"
-        f"🖥 Аптайм: {uptime} · База: {_fmt_size(dash['db_bytes'])}{ram_s}\n\n"
-        "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · <code>/supportset</code> · <code>/webhooks</code>"
+        f"🖥 Аптайм: {uptime} · База: {_fmt_size(dash['db_bytes'])}{ram_s}{extra_health}\n\n"
+        "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · "
+        "<code>/supportset</code> · <code>/maintenance</code> · <code>/webhooks</code>"
     )
 
 
@@ -408,8 +442,11 @@ def _admin_home_view(catalog: dict) -> tuple[str, InlineKeyboardMarkup]:
         f" · 🗂 База почт: {dash['mail_base_main']} (продано {dash['mail_base_sold']})"
         if dash["mail_base_total"] > 0 else ""
     )
+    maint = maintenance_state()
+    maint_line = "\n🔧 <b>РЕЖИМ ТЕХРАБОТ ВКЛЮЧЁН</b> — новые заказы закрыты (кроме админа)\n" if maint["on"] else ""
     text = (
-        f"🛠 <b>Админ-панель — {html.escape(catalog.get('shop_name', 'Магазин'))}</b>\n\n"
+        f"🛠 <b>Админ-панель — {html.escape(catalog.get('shop_name', 'Магазин'))}</b>\n"
+        f"{maint_line}\n"
         f"💰 За 24 ч: <b>{dash['today_paid']}</b> зак. · {' + '.join(sums)}\n"
         f"⏳ Ждут оплаты: <b>{dash['pending']}</b> · 👥 Людей: {dash['users_total']}\n"
         f"📦 Товаров: {len(catalog.get('products', []))}{base_part}\n"
@@ -668,16 +705,40 @@ async def admin_panel_callback(call: CallbackQuery, bot: Bot) -> None:
         await _safe_edit_admin(call, text, kb)
         return
 
-    if action in ("settings", "toggle_stars"):
+    if action in ("settings", "toggle_stars", "toggle_maint", "db_maint", "health_check"):
         if action == "toggle_stars":
             new_state = not stars_enabled()
             set_setting("stars_on", new_state)
             await call.answer("⭐ Stars включены" if new_state else "Stars выключены")
+        elif action == "toggle_maint":
+            cur = maintenance_state()
+            new_on = not cur["on"]
+            set_maintenance(new_on, cur["reason"] if new_on else "")
+            await call.answer("🔧 Техработы включены" if new_on else "✅ Техработы выключены")
+        elif action == "db_maint":
+            res = run_db_maintenance()
+            await call.answer(
+                f"БД обслужена: −{res['orders_pruned']} зак., −{res['promos_pruned']} пром., "
+                f"{_fmt_size(res['size_before'])} → {_fmt_size(res['size_after'])}",
+                show_alert=True,
+            )
+        elif action == "health_check":
+            rep = await collect_system_health()
+            msg = "✅ Всё в норме" if rep["ok"] else f"⚠️ Найдено проблем: {len(rep['issues'])}"
+            await call.answer(msg, show_alert=not rep["ok"])
         else:
             await call.answer()
         stars_btn = "⭐ Выкл Stars" if stars_enabled() else "⭐ Вкл Stars"
+        maint_btn = "✅ Выкл техработы" if maintenance_state()["on"] else "🔧 Вкл техработы"
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=stars_btn, callback_data="adm:toggle_stars")],
+            [
+                InlineKeyboardButton(text=stars_btn, callback_data="adm:toggle_stars"),
+                InlineKeyboardButton(text=maint_btn, callback_data="adm:toggle_maint"),
+            ],
+            [
+                InlineKeyboardButton(text="🩺 Проверить VPS", callback_data="adm:health_check"),
+                InlineKeyboardButton(text="🧹 Обслужить БД", callback_data="adm:db_maint"),
+            ],
             [
                 InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:settings"),
                 InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
@@ -984,6 +1045,42 @@ async def cmd_supportset(message: Message, command: CommandObject) -> None:
         f"✅ Аккаунт поддержки обновлён: <b>{html.escape(label)}</b>\n"
         f"Ссылка: {html.escape(url)}\n\n"
         "Кнопки в мини-приложении и команда /support теперь ведут на него."
+    )
+
+
+@router.message(Command("maintenance"))
+async def cmd_maintenance(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    if not raw:
+        st = maintenance_state()
+        status_s = "<b>ВКЛЮЧЕНЫ</b>" if st["on"] else "<b>выключены</b>"
+        reason_s = f"\nПричина: {html.escape(st['reason'])}" if st["on"] and st["reason"] else ""
+        await message.answer(
+            f"🔧 <b>Режим техработ:</b> {status_s}{reason_s}\n\n"
+            "Включить: <code>/maintenance on</code>\n"
+            "С причиной: <code>/maintenance on Обновляем цены, вернёмся через 15 минут</code>\n"
+            "Выключить: <code>/maintenance off</code>\n\n"
+            "<i>Во время техработ новые заказы закрыты для покупателей, но вы (админ) можете тестировать магазин, "
+            "а уже купленные товары в Кабинете остаются доступны.</i>"
+        )
+        return
+    parts = raw.split(None, 1)
+    head = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if head in ("off", "выкл", "0", "stop", "стоп", "open"):
+        set_maintenance(False)
+        await message.answer("✅ <b>Режим техработ выключен.</b> Магазин снова принимает заказы.")
+        return
+    if head in ("on", "вкл", "1", "start", "close"):
+        st = set_maintenance(True, rest)
+    else:
+        st = set_maintenance(True, raw)
+    reason_line = f"\nТекст для покупателей: <i>{html.escape(st['reason'])}</i>" if st["reason"] else ""
+    await message.answer(
+        f"🔧 <b>Режим техработ включён.</b>{reason_line}\n\n"
+        "Новые заказы и оплаты временно закрыты (вы как админ можете тестировать, "
+        "а Кабинет с уже купленными товарами продолжает работать).\n"
+        "Открыть магазин обратно: <code>/maintenance off</code>"
     )
 
 
