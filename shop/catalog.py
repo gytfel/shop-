@@ -13,7 +13,7 @@ CATALOG_TTL = 60.0
 MAX_ORDER_POSITIONS = 25
 MAX_RAW_ORDER_ITEMS = 100
 MAX_ITEM_QTY = 99
-CATALOG_CACHE: dict = {"data": None, "sha": None, "ts": 0.0}
+CATALOG_CACHE: dict = {"data": None, "sha": None, "etag": None, "ts": 0.0}
 
 
 class OutOfStock(Exception):
@@ -32,21 +32,49 @@ async def gh(method: str, path: str, **kwargs) -> dict:
         return data if isinstance(data, dict) else {}
 
 
+async def gh_get_conditional(path: str, *, etag: str | None = None, **kwargs) -> tuple[dict | None, str | None]:
+    """GET-запрос к GitHub Contents API с поддержкой ETag (If-None-Match -> 304 Not Modified без траты лимита)."""
+    headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+    if etag:
+        headers["If-None-Match"] = etag
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
+    session = get_http_session()
+    async with session.request("GET", url, headers=headers, **kwargs) as resp:
+        if resp.status == 304:
+            return None, etag
+        data = await resp.json(content_type=None)
+        if resp.status >= 300:
+            msg = data.get("message", f"GitHub вернул {resp.status}") if isinstance(data, dict) else f"GitHub вернул {resp.status}"
+            raise RuntimeError(msg)
+        new_etag = resp.headers.get("ETag") or resp.headers.get("etag") or etag
+        return (data if isinstance(data, dict) else {}), new_etag
+
+
 async def read_catalog(force: bool = False) -> tuple[dict, str | None]:
-    """Каталог и sha файла. Кэшируется на 60 с; при force=True всегда читает актуальный sha из GitHub."""
+    """Каталог и sha файла. Кэшируется на 60 с; при обращении к GitHub использует ETag (304 Not Modified)."""
     if not force and CATALOG_CACHE["data"] is not None and time.time() - CATALOG_CACHE["ts"] < CATALOG_TTL:
         return copy.deepcopy(CATALOG_CACHE["data"]), CATALOG_CACHE["sha"]
     if GITHUB_TOKEN:
         try:
-            data = await gh("GET", "products.json", params={"ref": GITHUB_BRANCH})
-            parsed = json.loads(base64.b64decode(data["content"]))
-            CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": data["sha"], "ts": time.time()})
-            return parsed, data["sha"]
+            cur_etag = CATALOG_CACHE.get("etag") if CATALOG_CACHE.get("data") is not None else None
+            data, new_etag = await gh_get_conditional("products.json", etag=cur_etag, params={"ref": GITHUB_BRANCH})
+            if data is None and CATALOG_CACHE["data"] is not None:
+                CATALOG_CACHE["ts"] = time.time()
+                return copy.deepcopy(CATALOG_CACHE["data"]), CATALOG_CACHE["sha"]
+            if data is not None:
+                parsed = json.loads(base64.b64decode(data["content"]))
+                CATALOG_CACHE.update({
+                    "data": copy.deepcopy(parsed),
+                    "sha": data["sha"],
+                    "etag": new_etag,
+                    "ts": time.time(),
+                })
+                return parsed, data["sha"]
         except Exception:
             logging.exception("Не удалось прочитать products.json с GitHub")
     parsed = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
     if not GITHUB_TOKEN:
-        CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": None, "ts": time.time()})
+        CATALOG_CACHE.update({"data": copy.deepcopy(parsed), "sha": None, "etag": None, "ts": time.time()})
     return parsed, None
 
 
@@ -75,7 +103,7 @@ async def save_catalog(catalog: dict, sha: str | None, message: str) -> None:
     text = json.dumps(catalog, ensure_ascii=False, indent=2) + "\n"
     resp = await put_file("products.json", text.encode(), message, sha)
     new_sha = (resp.get("content") or {}).get("sha") or sha
-    CATALOG_CACHE.update({"data": copy.deepcopy(catalog), "sha": new_sha, "ts": time.time()})
+    CATALOG_CACHE.update({"data": copy.deepcopy(catalog), "sha": new_sha, "etag": None, "ts": time.time()})
     try:
         CATALOG_FILE.write_text(text, encoding="utf-8")
     except Exception:
