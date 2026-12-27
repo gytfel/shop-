@@ -38,6 +38,8 @@ async def main() -> None:
         BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="shop", description="Открыть магазин"),
         BotCommand(command="my", description="Мои покупки"),
+        BotCommand(command="ref", description="Пригласить друга и бонусы"),
+        BotCommand(command="bonus", description="Бонус за подписку на канал"),
         BotCommand(command="support", description="Написать в поддержку"),
     ]
     admin_commands = buyer_commands + [
@@ -46,6 +48,8 @@ async def main() -> None:
         BotCommand(command="orders", description="Заказы и оплаты"),
         BotCommand(command="order", description="Подробности заказа"),
         BotCommand(command="stats", description="Статистика"),
+        BotCommand(command="sources", description="Источники трафика (UTM)"),
+        BotCommand(command="reviews", description="Отзывы покупателей"),
         BotCommand(command="accounts", description="Аккаунты и загрузка таблиц"),
         BotCommand(command="base", description="База почт и выгрузка .ods"),
         BotCommand(command="template", description="Скачать шаблон Excel"),
@@ -54,6 +58,9 @@ async def main() -> None:
         BotCommand(command="file", description="Прикрепить файл к товару"),
         BotCommand(command="refund", description="Отметить возврат"),
         BotCommand(command="promo", description="Промокоды и скидки"),
+        BotCommand(command="refset", description="Процент реферальной программы"),
+        BotCommand(command="reviewchan", description="Канал и задержка отзывов"),
+        BotCommand(command="subbonus", description="Бонус за подписку на канал"),
         BotCommand(command="broadcast", description="Рассылка пользователям"),
         BotCommand(command="backup", description="Резервная копия базы"),
         BotCommand(command="starsrate", description="Курс Stars и вкл/выкл"),
