@@ -427,6 +427,25 @@
     animation: shimmer 1.35s linear infinite;
   }
   @keyframes shimmer { to { background-position: -220% 0; } }
+  .maint-banner {
+    display: flex; align-items: flex-start; gap: 11px;
+    margin-bottom: 12px; padding: 13px 15px; border-radius: 20px;
+    background: linear-gradient(155deg, rgba(66,42,10,.88), rgba(28,18,7,.94));
+    border: 1px solid rgba(251,191,36,.38);
+    box-shadow: inset 0 1px 0 rgba(254,243,199,.16), 0 10px 26px rgba(0,0,0,.42);
+    color: #fef3c7; font-size: 13px; line-height: 1.4;
+  }
+  .maint-banner b { display: block; font-size: 14px; color: #fde68a; margin-bottom: 2px; }
+  .maint-banner .m-ico { font-size: 18px; line-height: 1.1; flex-shrink: 0; }
+  html.paused *, html.paused *::before, html.paused *::after { animation-play-state: paused !important; }
+  html.lite #bg::after, html.lite .hero::after { animation: none !important; opacity: .28; }
+  html.lite .hero, html.lite .card, html.lite .search, html.lite .chip, html.lite #tabs,
+  html.lite .panel, html.lite .order, html.lite .back, html.lite .row, html.lite .qty {
+    -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+  }
+  html.lite .hero { background: linear-gradient(155deg, #131e36 0%, #090e1a 60%, #060a13 100%); }
+  html.lite .card { background: rgba(15,22,38,.94); }
+  html.lite #tabs { background: rgba(11,17,30,.96); }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
     #fx { display: none !important; }
@@ -438,6 +457,10 @@
 <canvas id="fx" aria-hidden="true"></canvas>
 
 <main id="shop">
+  <div class="maint-banner" id="maintBanner" hidden>
+    <span class="m-ico" aria-hidden="true">🔧</span>
+    <div><b>Технические работы</b><span id="maintText"></span></div>
+  </div>
   <section class="hero" id="hero"></section>
   <div class="search-row">
     <label class="search">
@@ -503,6 +526,12 @@ if (tg) {
   tg.ready(); tg.expand();
   try { tg.setHeaderColor("#05080f"); tg.setBackgroundColor("#05080f"); } catch (e) {}
 }
+const isLiteDevice = Boolean(
+  (navigator.deviceMemory && navigator.deviceMemory <= 3) ||
+  (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) ||
+  (navigator.connection && navigator.connection.saveData)
+);
+if (isLiteDevice) document.documentElement.classList.add("lite");
 
 const $ = (id) => document.getElementById(id);
 const cart = (() => {                 // id товара -> количество (сохраняется в localStorage)
@@ -522,6 +551,7 @@ const cart = (() => {                 // id товара -> количество
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null, cabMarketing = null;
 let cabSupportUrl = null, cabSupportLabel = "@gytfelsupport";
+let maintState = { on: false, reason: "" }, isAdminUser = false;
 let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
 
 function el(tag, props = {}, ...children) {
@@ -676,6 +706,16 @@ function renderGrid(animate = false) {
     : [el("div", { className: "panel", style: "grid-column:1/-1" }, el("h3", { textContent: "Ничего не нашли" }), el("p", { textContent: "Попробуйте другой запрос или категорию." }))]));
 }
 
+function syncMaintenanceUI() {
+  const on = Boolean(maintState && maintState.on);
+  const msg = (maintState && maintState.reason) || "Оформление новых заказов временно приостановлено — скоро вернёмся.";
+  $("maintBanner").hidden = !on;
+  $("maintText").textContent = msg;
+  const blocked = on && !isAdminUser;
+  $("send").disabled = blocked;
+  $("send").textContent = blocked ? "Идут техработы" : (on && isAdminUser ? "Оформить заказ (тест админа)" : "Оформить заказ");
+}
+
 function updateCartUI() {
   $("openCart").hidden = tab !== "shop" || !count();
   $("openCart").textContent = `Корзина: ${count()} шт. · ${money(total())}`;
@@ -686,6 +726,7 @@ function updateCartUI() {
   $("promoBox").hidden = viaMenu || !count();
   const sum = appliedPromo ? appliedPromo.total : total();
   $("total").textContent = appliedPromo ? `Итого со скидкой: ${money(sum)}` : `Итого: ${money(sum)}`;
+  syncMaintenanceUI();
   if (opened) fillProduct();
   if (!count()) showCart(false);
 }
@@ -881,9 +922,27 @@ async function checkoutApi() {
     }));
   } catch (e) {
     $("error").textContent = e.message;
+    refreshHealth();
   } finally {
-    $("send").disabled = false;
+    syncMaintenanceUI();
   }
+}
+
+function refreshHealth() {
+  if (!catalog || !catalog.api_url) return;
+  fetch(catalog.api_url.replace(/\/$/, "") + "/api/health").then((r) => r.json())
+    .then((h) => {
+      if (h && typeof h === "object") {
+        maintState = { on: Boolean(h.maintenance), reason: h.maintenance_reason || "" };
+        syncMaintenanceUI();
+        if (maintState.on && tg && tg.initData && mine === null) {
+          api("/api/my", {}).then((resp) => {
+            if ("is_admin" in resp) isAdminUser = Boolean(resp.is_admin);
+            syncMaintenanceUI();
+          }).catch(() => {});
+        }
+      }
+    }).catch(() => {});
 }
 
 function refreshStock() {
@@ -983,6 +1042,10 @@ function sendViaLink() {
 
 $("send").onclick = () => {
   $("error").textContent = "";
+  if (maintState && maintState.on && !isAdminUser) {
+    $("error").textContent = maintState.reason || "Идут технические работы. Оформление новых заказов временно приостановлено.";
+    return;
+  }
   if (!tg || tg.platform === "unknown") {
     $("error").textContent = "Это предпросмотр. Оформить заказ можно, открыв магазин кнопкой Open в боте.";
     return;
@@ -1021,6 +1084,11 @@ async function loadCabinet() {
       cabMarketing = resp.marketing || null;
       if ("support_url" in resp) cabSupportUrl = resp.support_url || "";
       if ("support_label" in resp) cabSupportLabel = resp.support_label || "";
+      if ("is_admin" in resp) isAdminUser = Boolean(resp.is_admin);
+      if (resp.maintenance && typeof resp.maintenance === "object") {
+        maintState = { on: Boolean(resp.maintenance.on), reason: resp.maintenance.reason || "" };
+        syncMaintenanceUI();
+      }
     } catch (e) { mine = []; }
   } else {
     mine = null;
@@ -1164,7 +1232,7 @@ function renderCabinet() {
 
   function resize() {
     if (!canvas || !ctx) return;
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dpr = isLiteDevice ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     w = window.innerWidth; h = window.innerHeight;
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1173,9 +1241,9 @@ function renderCabinet() {
   window.addEventListener("resize", resize, { passive: true });
 
   function spawnRipple(x, y, strong = false) {
-    if (!ctx) return;
+    if (!ctx || document.hidden) return;
     ripples.push({ x, y, r: 4, maxR: strong ? 78 : 54, life: 1, speed: strong ? 0.032 : 0.038, strong });
-    const n = strong ? 9 : 5;
+    const n = isLiteDevice ? (strong ? 4 : 2) : (strong ? 9 : 5);
     for (let i = 0; i < n; i++) {
       const ang = (Math.PI * 2 * i) / n + (Math.random() - 0.5) * 0.55;
       const spd = (strong ? 1.5 : 0.9) + Math.random() * (strong ? 2.4 : 1.6);
@@ -1193,7 +1261,7 @@ function renderCabinet() {
   }
 
   function spawnMote(x, y) {
-    if (!ctx || sparks.length > 75) return;
+    if (!ctx || isLiteDevice || document.hidden || sparks.length > 75) return;
     sparks.push({
       x, y,
       vx: (Math.random() - 0.5) * 0.7, vy: (Math.random() - 0.5) * 0.7 - 0.25,
@@ -1233,11 +1301,11 @@ function renderCabinet() {
       if (s.life <= 0) { sparks.splice(i, 1); continue; }
       ctx.beginPath(); ctx.arc(s.x, s.y, s.size * s.life, 0, Math.PI * 2);
       ctx.fillStyle = `rgba(${s.hue},${(s.life * 0.85).toFixed(3)})`;
-      ctx.shadowColor = `rgba(${s.hue},0.75)`; ctx.shadowBlur = 8;
+      if (!isLiteDevice) { ctx.shadowColor = `rgba(${s.hue},0.75)`; ctx.shadowBlur = 8; }
       ctx.fill();
     }
-    ctx.shadowBlur = 0;
-    if (ripples.length || sparks.length) raf = requestAnimationFrame(tick);
+    if (!isLiteDevice) ctx.shadowBlur = 0;
+    if ((ripples.length || sparks.length) && !document.hidden) raf = requestAnimationFrame(tick);
     else raf = 0;
   }
 
@@ -1303,7 +1371,20 @@ function renderCabinet() {
     document.addEventListener(ev, clearTilt, { passive: true });
   });
   window.addEventListener("scroll", clearTilt, { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      ripples.length = 0; sparks.length = 0;
+      clearTilt();
+      if (ctx) ctx.clearRect(0, 0, w, h);
+    }
+  });
 })();
+
+document.addEventListener("visibilitychange", () => {
+  document.documentElement.classList.toggle("paused", document.hidden);
+  if (!document.hidden && payOrder && !$("pay").hidden) checkPaid();
+});
 
 /* ---------- загрузка каталога ---------- */
 fetch("products.json", { cache: "no-store" })
@@ -1315,6 +1396,7 @@ fetch("products.json", { cache: "no-store" })
     pruneCart();
     render(true);
     refreshStock();
+    refreshHealth();
   })
   .catch(() => { $("hero").textContent = "Не удалось загрузить каталог"; });
 </script>
