@@ -133,15 +133,52 @@ def cleanup_order_locks(active_order_ids: set[str]) -> None:
             ORDER_LOCKS.pop(oid, None)
 
 
-async def alert_admin(key: str, text: str) -> None:
+def prune_runtime_caches(now_wall: float | None = None, now_mono: float | None = None) -> int:
+    """Подчищает устаревшие временные записи в памяти (rate-limit, старые импорты, старые алерты)."""
+    wall = time.time() if now_wall is None else now_wall
+    mono = time.monotonic() if now_mono is None else now_mono
+    removed = 0
+    for bk in list(RATE_BUCKETS):
+        kept = [t for t in RATE_BUCKETS[bk] if mono - t < 300.0]
+        if kept:
+            RATE_BUCKETS[bk] = kept
+        else:
+            RATE_BUCKETS.pop(bk, None)
+            removed += 1
+    for tok in [k for k, v in list(PENDING_IMPORTS.items()) if wall - float(v.get("ts", 0)) > 1800]:
+        PENDING_IMPORTS.pop(tok, None)
+        removed += 1
+    for akey in [k for k, ts in list(ERROR_ALERTS.items()) if wall - ts > 86400]:
+        ERROR_ALERTS.pop(akey, None)
+        removed += 1
+    return removed
+
+
+async def alert_admin(key: str, text: str, cooldown: float | None = None) -> bool:
     bot = STATE.get("bot")
     if not ADMIN_ID or not bot:
-        return
+        return False
     now = time.time()
-    if now - ERROR_ALERTS.get(key, 0) < ERROR_COOLDOWN:
-        return
+    cd = ERROR_COOLDOWN if cooldown is None else float(cooldown)
+    if now - ERROR_ALERTS.get(key, 0) < cd:
+        return False
     ERROR_ALERTS[key] = now
     try:
         await bot.send_message(ADMIN_ID, f"⚠️ <b>Сбой:</b> {html.escape(text[:700])}")
+        return True
     except Exception:
         logging.exception("Не удалось отправить алерт админу")
+        return False
+
+
+async def notify_admin_recovery(key: str, text: str) -> bool:
+    ERROR_ALERTS.pop(key, None)
+    bot = STATE.get("bot")
+    if not ADMIN_ID or not bot:
+        return False
+    try:
+        await bot.send_message(ADMIN_ID, f"✅ <b>Восстановлено:</b> {html.escape(text[:700])}")
+        return True
+    except Exception:
+        logging.exception("Не удалось отправить уведомление о восстановлении админу")
+        return False
