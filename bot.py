@@ -11,7 +11,7 @@ from shop.api import start_api
 from shop.handlers import admin_router, common_router, user_router
 from shop.payments import CRYPTO_ON, PLATEGA_ON, WEBHOOK_ON, payment_watcher
 from shop.state import STATE, alert_admin, close_http_session, menu_watcher, sync_menu_button
-from shop.storage import backup_watcher, close_db, init_db, stars_enabled
+from shop.storage import backup_watcher, close_db, health_watcher, init_db, stars_enabled
 
 dp = Dispatcher()
 
@@ -67,6 +67,7 @@ async def main() -> None:
         BotCommand(command="lowstock", description="Порог малого остатка"),
         BotCommand(command="remind", description="Напоминание о неоплате"),
         BotCommand(command="supportset", description="Аккаунт поддержки"),
+        BotCommand(command="maintenance", description="Режим техработ (вкл/выкл)"),
         BotCommand(command="webhooks", description="Адреса для вебхуков оплаты"),
         BotCommand(command="add", description="Добавить товар"),
         BotCommand(command="price", description="Изменить цену"),
@@ -91,6 +92,7 @@ async def main() -> None:
     watcher = asyncio.create_task(payment_watcher(bot))
     backup_task = asyncio.create_task(backup_watcher(bot))
     menu_task = asyncio.create_task(menu_watcher(bot))
+    health_task = asyncio.create_task(health_watcher(bot))
     dp.include_routers(common_router, admin_router, user_router)  # порядок важен: fallback в user обрабатывается последним
     try:
         await dp.start_polling(bot)
@@ -98,6 +100,7 @@ async def main() -> None:
         watcher.cancel()
         backup_task.cancel()
         menu_task.cancel()
+        health_task.cancel()
         if api_runner is not None:
             await api_runner.cleanup()
         await close_http_session()
