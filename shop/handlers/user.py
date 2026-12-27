@@ -30,6 +30,7 @@ from shop.storage import (
     get_promo,
     get_review_by_order,
     get_user_marketing,
+    is_maintenance_blocked,
     list_user_orders,
     list_user_personal_promos,
     ref_percent,
@@ -551,6 +552,10 @@ async def cancel_order_button(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("pay:"))
 async def pay_button(call: CallbackQuery, bot: Bot) -> None:
+    blocked, m_reason = is_maintenance_blocked(call.from_user.id)
+    if blocked:
+        await call.answer(m_reason[:200], show_alert=True)
+        return
     if not check_rate_limit("pay", call.from_user.id, 8, 60):
         await call.answer("Слишком много попыток оплаты. Подождите немного.", show_alert=True)
         return
@@ -594,6 +599,10 @@ async def pay_button(call: CallbackQuery, bot: Bot) -> None:
 
 @router.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery) -> None:
+    blocked, m_reason = is_maintenance_blocked(query.from_user.id)
+    if blocked:
+        await query.answer(ok=False, error_message=m_reason[:200])
+        return
     order = get_order(query.invoice_payload)
     ok = bool(
         order
