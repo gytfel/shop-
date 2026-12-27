@@ -66,6 +66,7 @@ async def main() -> None:
         BotCommand(command="starsrate", description="Курс Stars и вкл/выкл"),
         BotCommand(command="lowstock", description="Порог малого остатка"),
         BotCommand(command="remind", description="Напоминание о неоплате"),
+        BotCommand(command="supportset", description="Аккаунт поддержки"),
         BotCommand(command="webhooks", description="Адреса для вебхуков оплаты"),
         BotCommand(command="add", description="Добавить товар"),
         BotCommand(command="price", description="Изменить цену"),
