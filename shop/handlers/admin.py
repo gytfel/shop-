@@ -51,6 +51,7 @@ from shop.storage import (
     add_delivery_file,
     admin_dashboard_summary,
     clear_delivery_files,
+    clear_mail_base_sync_links,
     clear_product_keys,
     current_stars_rate,
     delete_delivery_product,
@@ -59,6 +60,7 @@ from shop.storage import (
     existing_queued_hashes,
     get_order,
     get_sheet_map,
+    is_real_sold_status,
     is_sold_status,
     issued_count,
     list_delivery_items,
@@ -70,6 +72,7 @@ from shop.storage import (
     mail_base_count,
     mark_mail_base_synced,
     remind_after_minutes,
+    remove_delivery_items_by_hashes,
     reset_issued_history,
     save_promo,
     send_backup,
@@ -471,11 +474,18 @@ async def admin_panel_callback(call: CallbackQuery, bot: Bot) -> None:
         for svc in MAIL_BASE_SERVICES:
             pid = resolve_sheet_product(svc, catalog, smap)
             if not pid or pid not in by_id:
-                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>)")
+                removed = _unlist_mail_base_rows(svc, pid=None)
+                rem_s = f" (снято со склада: −{removed})" if removed else ""
+                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>){rem_s}")
                 continue
-            ready, added, dupes = _sync_mail_base_sheet(svc, pid)
-            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
-            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{dup_s})")
+            ready, added, dupes, removed = _sync_mail_base_sheet(svc, pid)
+            extra = []
+            if dupes:
+                extra.append(f"дублей/выдано: {dupes}")
+            if removed:
+                extra.append(f"снято: −{removed}")
+            extra_s = f", {', '.join(extra)}" if extra else ""
+            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{extra_s})")
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="📥 Скачать .ods", callback_data="adm:base_dl"),
@@ -882,21 +892,63 @@ def _store_pending_import(payload: dict) -> str:
     return tok
 
 
-def _sync_mail_base_sheet(sheet: str, pid: str) -> tuple[int, int, int]:
-    """Синхронизирует готовые (непроданные с паролем ИИ) строки листа mail_base в склад товара."""
+def _unlist_mail_base_rows(sheet: str, pid: str | None = None) -> int:
+    """Снимает с очереди продаж строки листа mail_base, которые стали недоступны (пауза/бан/занят/продан и т.п.)."""
+    rows = list_mail_base(sheet).get(sheet, [])
+    to_remove: list[tuple[str, str]] = []
+    unlinked_keys: list[str] = []
+    for r in rows:
+        if mail_row_to_entry(r) is not None:
+            continue
+        old_pid = r.get("product_id") or ""
+        old_hash = r.get("entry_hash") or ""
+        if old_pid and old_hash:
+            to_remove.append((old_pid, old_hash))
+            if not is_real_sold_status(r.get("status", "")):
+                unlinked_keys.append(r["email_key"])
+        svc_pw = str(r.get("service_password") or "").strip()
+        if pid and svc_pw:
+            fallback_hash = account_hash({"login": r["email"], "password": svc_pw})
+            to_remove.append((pid, fallback_hash))
+    removed = remove_delivery_items_by_hashes(to_remove)
+    if unlinked_keys:
+        clear_mail_base_sync_links(sheet, unlinked_keys)
+    return removed
+
+
+def _sync_mail_base_sheet(sheet: str, pid: str) -> tuple[int, int, int, int]:
+    """Синхронизирует лист mail_base со складом товара: снимает паузу/бан/устаревшее и догружает готовые."""
     rows = list_mail_base(sheet).get(sheet, [])
     entries, links = [], []
+    stale_remove: list[tuple[str, str]] = []
+    unlinked_keys: list[str] = []
     for r in rows:
+        old_pid = r.get("product_id") or ""
+        old_hash = r.get("entry_hash") or ""
         entry = mail_row_to_entry(r)
         if not entry:
+            if old_pid and old_hash:
+                stale_remove.append((old_pid, old_hash))
+                if not is_real_sold_status(r.get("status", "")):
+                    unlinked_keys.append(r["email_key"])
+            svc_pw = str(r.get("service_password") or "").strip()
+            if svc_pw:
+                stale_remove.append((pid, account_hash({"login": r["email"], "password": svc_pw})))
             continue
+        new_hash = account_hash(entry)
+        if old_pid and old_hash and (old_pid, old_hash) != (pid, new_hash):
+            stale_remove.append((old_pid, old_hash))
         entries.append(entry)
-        links.append((r["email_key"], account_hash(entry)))
+        links.append((r["email_key"], new_hash))
+
+    removed = remove_delivery_items_by_hashes(stale_remove)
+    if unlinked_keys:
+        clear_mail_base_sync_links(sheet, unlinked_keys)
     if not entries:
-        return 0, 0, 0
+        return 0, 0, 0, removed
     added, dupes = add_accounts_to_product(pid, entries)
     mark_mail_base_synced(sheet, pid, links)
-    return len(entries), added, dupes
+    return len(entries), added, dupes, removed
 
 
 def _mail_base_summary_lines(catalog: dict) -> list[str]:
@@ -911,14 +963,16 @@ def _mail_base_summary_lines(catalog: dict) -> list[str]:
         rows = base.get(svc, [])
         if not rows:
             continue
-        sold = sum(1 for r in rows if is_sold_status(r.get("status", "")))
+        sold = sum(1 for r in rows if is_real_sold_status(r.get("status", "")))
+        paused = sum(1 for r in rows if is_sold_status(r.get("status", "")) and not is_real_sold_status(r.get("status", "")))
         ready = sum(1 for r in rows if mail_row_to_entry(r) is not None)
         pid = resolve_sheet_product(svc, catalog, smap)
         if pid and pid in by_id:
             link = f"→ {html.escape(by_id[pid]['name'])} (<code>{html.escape(pid)}</code>, в продаже: {stock_of(pid) or 0})"
         else:
             link = f"не привязан (<code>/base map {svc} id</code>)"
-        lines.append(f"• <b>{svc}</b>: {len(rows)} строк · готово: {ready} · продано: {sold} · {link}")
+        pause_s = f" · снято/пауза: {paused}" if paused else ""
+        lines.append(f"• <b>{svc}</b>: {len(rows)} строк · готово: {ready} · продано: {sold}{pause_s} · {link}")
     return lines
 
 
@@ -1025,21 +1079,30 @@ async def _handle_mail_base_import(message: Message, fname: str, sheets: list[tu
             continue
         rows = list_mail_base(svc).get(svc, [])
         ready = sum(1 for r in rows if mail_row_to_entry(r) is not None)
-        sold = sum(1 for r in rows if is_sold_status(r.get("status", "")))
+        sold = sum(1 for r in rows if is_real_sold_status(r.get("status", "")))
+        paused = sum(1 for r in rows if is_sold_status(r.get("status", "")) and not is_real_sold_status(r.get("status", "")))
         pid = resolve_sheet_product(svc, catalog, smap)
         clone_s = f", черновиков из «{MAIL_BASE_MAIN}»: +{cloned_added}" if cloned_added else ""
+        pause_s = f" · пауза/бан: {paused}" if paused else ""
         if pid and pid in by_id:
-            _, added, dupes = _sync_mail_base_sheet(svc, pid)
-            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+            _, added, dupes, removed = _sync_mail_base_sheet(svc, pid)
+            extra = []
+            if dupes:
+                extra.append(f"дублей/выдано: {dupes}")
+            if removed:
+                extra.append(f"снято с продажи: −{removed}")
+            extra_s = f", {', '.join(extra)}" if extra else ""
             lines.append(
                 f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])} (<code>{html.escape(pid)}</code>): "
-                f"{len(rows)} шт. · готово: {ready} (+{added}{dup_s}) · продано: {sold}{clone_s}"
+                f"{len(rows)} шт. · готово: {ready} (+{added}{extra_s}) · продано: {sold}{pause_s}{clone_s}"
             )
         else:
+            removed = _unlist_mail_base_rows(svc, pid=None)
+            rem_s = f" · снято с продажи: −{removed}" if removed else ""
             if ready > 0:
                 unmapped.append(f"<code>/base map {svc} id</code>")
             lines.append(
-                f"• <b>{svc}</b>: {len(rows)} шт. · готово: {ready} · продано: {sold}{clone_s}"
+                f"• <b>{svc}</b>: {len(rows)} шт. · готово: {ready} · продано: {sold}{pause_s}{rem_s}{clone_s}"
                 + (f" (пароль {svc} заполнен — привяжите товар)" if ready else f" (заполните «Пароль {svc}»)")
             )
     note = ""
@@ -1098,11 +1161,16 @@ async def cmd_base(message: Message, command: CommandObject, bot: Bot) -> None:
             await message.answer("Нет товара с таким id. Список: /products")
             return
         set_sheet_map(canon, target)
-        ready, added, dupes = _sync_mail_base_sheet(canon, target)
-        dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+        ready, added, dupes, removed = _sync_mail_base_sheet(canon, target)
+        extra = []
+        if dupes:
+            extra.append(f"дублей/выдано: {dupes}")
+        if removed:
+            extra.append(f"снято: −{removed}")
+        extra_s = f", {', '.join(extra)}" if extra else ""
         await message.answer(
             f"✅ Лист <b>{canon}</b> привязан к «{html.escape(by_id[target]['name'])}» (<code>{html.escape(target)}</code>).\n"
-            f"Готовых строк: {ready} · добавлено в склад: +{added}{dup_s}."
+            f"Готовых строк: {ready} · добавлено в склад: +{added}{extra_s}."
         )
         return
 
@@ -1115,11 +1183,18 @@ async def cmd_base(message: Message, command: CommandObject, bot: Bot) -> None:
         for svc in MAIL_BASE_SERVICES:
             pid = resolve_sheet_product(svc, catalog, smap)
             if not pid or pid not in by_id:
-                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>)")
+                removed = _unlist_mail_base_rows(svc, pid=None)
+                rem_s = f" (снято со склада: −{removed})" if removed else ""
+                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>){rem_s}")
                 continue
-            ready, added, dupes = _sync_mail_base_sheet(svc, pid)
-            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
-            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{dup_s})")
+            ready, added, dupes, removed = _sync_mail_base_sheet(svc, pid)
+            extra = []
+            if dupes:
+                extra.append(f"дублей/выдано: {dupes}")
+            if removed:
+                extra.append(f"снято: −{removed}")
+            extra_s = f", {', '.join(extra)}" if extra else ""
+            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{extra_s})")
         await message.answer("🔄 <b>Синхронизация базы со складом</b>\n\n" + "\n".join(out))
         return
 
