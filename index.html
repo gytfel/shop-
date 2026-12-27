@@ -521,6 +521,7 @@ const cart = (() => {                 // id товара -> количество
 })();
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null, cabMarketing = null;
+let cabSupportUrl = null, cabSupportLabel = "@gytfelsupport";
 let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
 
 function el(tag, props = {}, ...children) {
@@ -995,6 +996,17 @@ function openBot(payload) {
   if (tg) tg.openTelegramLink(url); else window.open(url);
 }
 
+function openSupport() {
+  const url = cabSupportUrl !== null ? cabSupportUrl : (catalog.support_url || "https://t.me/gytfelsupport");
+  if (!url) { openBot("support"); return; }
+  if (tg) {
+    if (/^(https?:\/\/t\.me\/|tg:\/\/)/i.test(url)) tg.openTelegramLink(url);
+    else tg.openLink(url);
+  } else {
+    window.open(url, "_blank");
+  }
+}
+
 const panel = (title, text, label, onclick) => el("div", { className: "panel" },
   el("h3", { textContent: title }), el("p", { textContent: text }), el("button", { className: "primary", textContent: label, onclick }));
 
@@ -1007,6 +1019,8 @@ async function loadCabinet() {
       const resp = await api("/api/my", {});
       mine = resp.orders || [];
       cabMarketing = resp.marketing || null;
+      if ("support_url" in resp) cabSupportUrl = resp.support_url || "";
+      if ("support_label" in resp) cabSupportLabel = resp.support_label || "";
     } catch (e) { mine = []; }
   } else {
     mine = null;
@@ -1038,7 +1052,17 @@ function renderCabinet() {
     el("button", { className: key === cabTab ? "on" : "", textContent: label, onclick: () => { cabTab = key; renderCabinet(); } })));
   const box = $("cabBody");
   if (cabTab === "support") {
-    box.replaceChildren(panel("Нужна помощь?", "Не пришёл товар или вопрос по оплате? Напишите нам, ответим в чате с ботом.", "Написать в поддержку", () => openBot("support")));
+    const supUrl = cabSupportUrl !== null ? cabSupportUrl : (catalog.support_url || "https://t.me/gytfelsupport");
+    if (supUrl) {
+      const supLbl = cabSupportLabel || "@gytfelsupport";
+      box.replaceChildren(panel(
+        "Нужна помощь?",
+        `Не пришёл товар или вопрос по оплате? Напишите напрямую в поддержку ${supLbl} — ответим как можно быстрее.`,
+        "Написать в поддержку",
+        openSupport));
+    } else {
+      box.replaceChildren(panel("Нужна помощь?", "Не пришёл товар или вопрос по оплате? Напишите нам, ответим в чате с ботом.", "Написать в поддержку", () => openBot("support")));
+    }
     return;
   }
   if (cabTab === "bonus") {
