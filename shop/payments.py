@@ -32,6 +32,7 @@ from shop.storage import (
     get_order,
     get_promo,
     grant_referral_promo_for_order,
+    is_maintenance_blocked,
     list_orders_needing_review,
     list_pending_orders,
     low_stock_threshold,
@@ -548,6 +549,10 @@ def new_order_id() -> str:
 
 async def place_order(message: Message, bot: Bot, data: dict) -> None:
     buyer = message.from_user
+    blocked, m_reason = is_maintenance_blocked(buyer.id)
+    if blocked:
+        await message.answer(f"🔧 {html.escape(m_reason)}")
+        return
     if not check_rate_limit("order", buyer.id, 5, 60):
         await message.answer("Слишком много заказов подряд. Подождите минуту и попробуйте снова.")
         return
