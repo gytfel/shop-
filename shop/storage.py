@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import hashlib
 import html
 import io
@@ -6,17 +7,28 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import time
 import zipfile
 from pathlib import Path
 
+import aiohttp
 from aiogram import Bot
 from aiogram.types import BufferedInputFile
 
-from config import ADMIN_ID, DATA_DIR, LOW_STOCK_THRESHOLD, REMIND_AFTER_MIN, STARS_ON, STARS_RUB_RATE
-from shop.state import CATALOG_FILE, plain
+import config
+from config import ADMIN_ID, API_PORT, DATA_DIR, LOW_STOCK_THRESHOLD, REMIND_AFTER_MIN, STARS_ON, STARS_RUB_RATE
+from shop.state import (
+    CATALOG_FILE,
+    STATE,
+    alert_admin,
+    get_http_session,
+    notify_admin_recovery,
+    plain,
+    prune_runtime_caches,
+)
 
 ORDER_TTL = 24 * 3600      # неоплаченный заказ закрывается через сутки
 RESERVE_TTL = 15 * 60      # мягкий резерв ключей на время оформления оплаты (15 мин)
@@ -92,6 +104,7 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(_db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA journal_size_limit=4194304")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -476,6 +489,45 @@ def sub_bonus_config() -> dict:
 
 
 DEFAULT_SUPPORT_CONTACT = "@gytfelsupport"
+DEFAULT_MAINTENANCE_MSG = "Идут технические работы. Оформление новых заказов временно приостановлено — скоро вернёмся."
+
+
+def maintenance_state() -> dict:
+    """Текущее состояние режима техработ: {'on': bool, 'reason': str, 'since': float}."""
+    raw = get_setting("maintenance", None)
+    if not isinstance(raw, dict):
+        return {"on": False, "reason": "", "since": 0.0}
+    return {
+        "on": bool(raw.get("on", False)),
+        "reason": str(raw.get("reason") or "").strip()[:240],
+        "since": float(raw.get("since") or 0.0),
+    }
+
+
+def set_maintenance(on: bool, reason: str = "") -> dict:
+    clean_reason = " ".join(str(reason or "").split())[:240]
+    st = {
+        "on": bool(on),
+        "reason": clean_reason if on else "",
+        "since": time.time() if on else 0.0,
+    }
+    set_setting("maintenance", st)
+    return st
+
+
+def is_maintenance_blocked(user_id: int | None = None) -> tuple[bool, str]:
+    """Возвращает (True, сообщение) если включены техработы и пользователь не админ."""
+    st = maintenance_state()
+    if not st["on"]:
+        return False, ""
+    admin_id = config.ADMIN_ID or ADMIN_ID
+    if admin_id and user_id is not None:
+        try:
+            if int(user_id) == int(admin_id):
+                return False, ""
+        except (TypeError, ValueError):
+            pass
+    return True, st["reason"] or DEFAULT_MAINTENANCE_MSG
 
 
 def support_contact() -> tuple[str, str]:
@@ -1848,3 +1900,216 @@ async def backup_watcher(bot: Bot) -> None:
                 set_setting("last_backup", time.time())
         except Exception:
             logging.exception("Ошибка ежедневного бэкапа")
+
+
+# ---------- автообслуживание SQLite и самопроверка сервера (Watchdog) ----------
+
+WATCHDOG_INTERVAL = 1800          # проверка каждые 30 минут
+WATCHDOG_ALERT_COOLDOWN = 6 * 3600
+WATCHDOG_DISK_MIN_MB = 500
+WATCHDOG_DISK_MIN_PCT = 10
+WATCHDOG_RAM_WARN_MB = 300.0
+WATCHDOG_BACKUP_MAX_AGE = 48 * 3600
+
+
+def last_db_maintenance() -> dict | None:
+    raw = get_setting("last_db_maint", None)
+    return raw if isinstance(raw, dict) else None
+
+
+def run_db_maintenance(
+    now: float | None = None,
+    *,
+    dead_order_days: int = 45,
+    expired_promo_days: int = 14,
+) -> dict:
+    """Безопасная уборка SQLite: старые отменённые/просроченные заказы, истёкшие личные промокоды, WAL checkpoint и optimize."""
+    now = time.time() if now is None else float(now)
+    conn = get_conn()
+    size_before = db_size_bytes()
+    dead_cutoff = now - max(31, int(dead_order_days)) * 86400
+    promo_cutoff = now - max(1, int(expired_promo_days)) * 86400
+
+    with conn:
+        cur_o = conn.execute(
+            "DELETE FROM orders WHERE status IN ('cancelled', 'expired') AND created < ?",
+            (dead_cutoff,),
+        )
+        orders_pruned = int(cur_o.rowcount or 0)
+        cur_p = conn.execute(
+            "DELETE FROM promos WHERE owner_id > 0 AND expires > 0 AND expires < ? "
+            "AND NOT EXISTS (SELECT 1 FROM orders WHERE promo = promos.code AND status = 'pending')",
+            (promo_cutoff,),
+        )
+        promos_pruned = int(cur_p.rowcount or 0)
+
+    wal_busy = 0
+    try:
+        conn.execute("PRAGMA optimize")
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if row is not None:
+            wal_busy = int(row[0] or 0)
+    except sqlite3.OperationalError:
+        logging.warning("Пропуск wal_checkpoint: база временно занята")
+
+    gc.collect()
+    size_after = db_size_bytes()
+    summary = {
+        "ts": now,
+        "orders_pruned": orders_pruned,
+        "promos_pruned": promos_pruned,
+        "wal_busy": wal_busy,
+        "size_before": size_before,
+        "size_after": size_after,
+    }
+    set_setting("last_db_maint", summary)
+    return summary
+
+
+async def collect_system_health(*, check_api: bool = True, now: float | None = None) -> dict:
+    """Собирает срез здоровья VPS/базы/API/RAM/бэкапа и список активных проблем."""
+    now = time.time() if now is None else float(now)
+    issues: dict[str, str] = {}
+
+    # 1. Свободное место на диске, где лежит SQLite
+    disk_info = {"ok": True, "free_mb": None, "total_mb": None, "free_pct": None}
+    try:
+        du = shutil.disk_usage(str(_db_path.parent))
+        free_mb = round(du.free / (1024 * 1024))
+        total_mb = max(1, round(du.total / (1024 * 1024)))
+        free_pct = round(du.free * 100 / du.total) if du.total > 0 else 100
+        disk_ok = free_mb >= WATCHDOG_DISK_MIN_MB and free_pct >= WATCHDOG_DISK_MIN_PCT
+        disk_info = {"ok": disk_ok, "free_mb": free_mb, "total_mb": total_mb, "free_pct": free_pct}
+        if not disk_ok:
+            issues["disk"] = (
+                f"Мало места на диске VPS: свободно {free_mb} МБ ({free_pct}% из {total_mb} МБ). "
+                "Очистите логи или расширьте диск."
+            )
+    except OSError as e:
+        disk_info = {"ok": False, "free_mb": None, "total_mb": None, "free_pct": None}
+        issues["disk"] = f"Не удалось проверить свободное место на диске: {e}"
+
+    # 2. Целостность SQLite и размер WAL
+    wal_path = _db_path.with_name(_db_path.name + "-wal")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    db_info = {"ok": True, "detail": "ok", "size_bytes": db_size_bytes(), "wal_bytes": wal_bytes}
+    try:
+        qrow = get_conn().execute("PRAGMA quick_check").fetchone()
+        detail = str(qrow[0]) if qrow else "unknown"
+        if detail.lower() != "ok":
+            db_info["ok"] = False
+            db_info["detail"] = detail
+            issues["db"] = f"Ошибка целостности SQLite (quick_check): {detail}"
+    except Exception as e:
+        db_info["ok"] = False
+        db_info["detail"] = str(e)
+        issues["db"] = f"База SQLite не отвечает: {e}"
+
+    # 3. Расход оперативной памяти (Linux /proc/self/status)
+    ram_mb = _process_rss_mb()
+    ram_ok = ram_mb is None or ram_mb < WATCHDOG_RAM_WARN_MB
+    if not ram_ok:
+        issues["ram"] = (
+            f"Высокий расход RAM процессом бота: {ram_mb} МБ (порог {WATCHDOG_RAM_WARN_MB:g} МБ)."
+        )
+
+    # 4. Локальный HTTP API мини-аппа
+    api_info = {"ok": True, "detail": "OK"}
+    if STATE.get("api_error"):
+        api_info = {"ok": False, "detail": str(STATE["api_error"])}
+        issues["api"] = str(STATE["api_error"])
+    elif check_api:
+        try:
+            session = get_http_session()
+            async with session.get(
+                f"http://127.0.0.1:{API_PORT}/api/health",
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status != 200 or not isinstance(data, dict) or not data.get("ok"):
+                    api_info = {"ok": False, "detail": f"HTTP {resp.status}"}
+                    issues["api"] = f"Локальный API мини-аппа ответил некорректно (HTTP {resp.status})."
+        except Exception as e:
+            api_info = {"ok": False, "detail": str(e)}
+            issues["api"] = f"Локальный API мини-аппа (127.0.0.1:{API_PORT}) не отвечает: {e}"
+    else:
+        api_info = {"ok": True, "detail": "не проверялось"}
+
+    # 5. Свежесть ежедневного бэкапа (предупреждаем, только если есть данные и бэкапа не было > 48 ч)
+    backup_info = {"ok": True, "age_hours": None}
+    try:
+        if (config.ADMIN_ID or ADMIN_ID) and has_backup_data():
+            last_bk = float(get_setting("last_backup", 0) or 0)
+            uptime = now - float(STATE.get("started_at") or now)
+            if last_bk > 0:
+                age_s = max(0.0, now - last_bk)
+                backup_info["age_hours"] = round(age_s / 3600, 1)
+                if age_s > WATCHDOG_BACKUP_MAX_AGE:
+                    backup_info["ok"] = False
+                    issues["backup"] = (
+                        f"Резервная копия базы не отправлялась уже {round(age_s / 3600)} ч. "
+                        "Проверьте /backup."
+                    )
+            elif uptime > 26 * 3600:
+                backup_info["ok"] = False
+                issues["backup"] = "Ежедневная резервная копия базы ещё ни разу не отправилась за сутки."
+    except Exception:
+        logging.exception("Ошибка проверки статуса бэкапа")
+
+    report = {
+        "ts": now,
+        "ok": not issues,
+        "disk": disk_info,
+        "db": db_info,
+        "ram_mb": ram_mb,
+        "ram_ok": ram_ok,
+        "api": api_info,
+        "backup": backup_info,
+        "issues": issues,
+    }
+    STATE["health"] = report
+    return report
+
+
+async def run_watchdog_once(bot: Bot, *, check_api: bool = True, now: float | None = None) -> dict:
+    """Запускает одну проверку здоровья, шлёт тревоги при сбое и уведомления при восстановлении."""
+    report = await collect_system_health(check_api=check_api, now=now)
+    active: dict[str, str] = STATE.setdefault("watchdog_active", {})
+    for key, msg in report["issues"].items():
+        active[key] = msg
+        await alert_admin(f"wd:{key}", msg, cooldown=WATCHDOG_ALERT_COOLDOWN)
+    for key in [k for k in active if k not in report["issues"]]:
+        prev = active.pop(key)
+        await notify_admin_recovery(f"wd:{key}", f"Проблема устранена ({prev})")
+    prune_runtime_caches()
+    return report
+
+
+async def health_watcher(bot: Bot) -> None:
+    """Фоновый Watchdog (раз в 30 мин) + ежесуточное автообслуживание SQLite."""
+    await asyncio.sleep(30)
+    try:
+        await run_watchdog_once(bot)
+    except Exception:
+        logging.exception("Ошибка стартовой самопроверки Watchdog")
+    while True:
+        await asyncio.sleep(WATCHDOG_INTERVAL)
+        try:
+            await run_watchdog_once(bot)
+        except Exception:
+            logging.exception("Ошибка самопроверки Watchdog")
+        try:
+            now = time.time()
+            last_m = last_db_maintenance()
+            uptime = now - float(STATE.get("started_at") or now)
+            due = (last_m is None and uptime >= 3600) or (
+                last_m is not None and now - float(last_m.get("ts") or 0) >= 86400
+            )
+            if due:
+                res = run_db_maintenance(now=now)
+                logging.info(
+                    "Автообслуживание SQLite: удалено заказов=%s, промокодов=%s, размер %s -> %s Б",
+                    res["orders_pruned"], res["promos_pruned"], res["size_before"], res["size_after"],
+                )
+        except Exception:
+            logging.exception("Ошибка автообслуживания SQLite")
