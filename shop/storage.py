@@ -1212,6 +1212,68 @@ def commit_paid_order(order: dict, method: str, build_parts_fn) -> tuple[bool, l
 
 # ---------- статистика ----------
 
+def _pct(num: int, den: int) -> int:
+    if den <= 0:
+        return 0
+    return min(100, round(num * 100 / den))
+
+
+def _process_rss_mb() -> float | None:
+    """Текущее потребление RAM процессом (МБ) из /proc/self/status на Linux."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return round(kb / 1024, 1)
+    except OSError:
+        pass
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def db_size_bytes() -> int:
+    total = 0
+    for p in (_db_path, _db_path.with_name(_db_path.name + "-wal"), _db_path.with_name(_db_path.name + "-shm")):
+        try:
+            if p.exists():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def admin_dashboard_summary(now: float | None = None) -> dict:
+    """Сводные показатели для главной карточки /admin и экрана состояния."""
+    now = now or time.time()
+    conn = get_conn()
+    r24 = conn.execute(
+        "SELECT COUNT(*) AS cnt, "
+        "COALESCE(SUM(CASE WHEN paid_via != 'stars' THEN total ELSE 0 END), 0) AS rub, "
+        "COALESCE(SUM(CASE WHEN paid_via = 'stars' THEN stars ELSE 0 END), 0) AS stars "
+        "FROM orders WHERE status = 'paid' AND COALESCE(paid_at, created) >= ?",
+        (now - 86400,),
+    ).fetchone()
+    pend = int(conn.execute("SELECT COUNT(*) AS cnt FROM orders WHERE status = 'pending'").fetchone()["cnt"] or 0)
+    users_total, users_active = user_counts()
+    mb_rows = conn.execute("SELECT sheet, status FROM mail_base").fetchall()
+    mb_main = sum(1 for r in mb_rows if r["sheet"] == "Почты")
+    mb_sold = sum(1 for r in mb_rows if r["sheet"] != "Почты" and is_sold_status(r["status"] or ""))
+    return {
+        "today_paid": int(r24["cnt"] or 0),
+        "today_rub": int(r24["rub"] or 0),
+        "today_stars": int(r24["stars"] or 0),
+        "pending": pend,
+        "users_total": users_total,
+        "users_active": users_active,
+        "mail_base_total": len(mb_rows),
+        "mail_base_main": mb_main,
+        "mail_base_sold": mb_sold,
+        "db_bytes": db_size_bytes(),
+        "ram_mb": _process_rss_mb(),
+    }
+
+
 def stats_text(now: float | None = None) -> str:
     now = now or time.time()
     conn = get_conn()
@@ -1236,10 +1298,44 @@ def stats_text(now: float | None = None) -> str:
         sums = [s for s in (f"{rub} {PAY_SIGN}" if rub or not stars else "", f"{stars} ⭐" if stars else "") if s]
         lines.append(f"{label}: {cnt} зак. · {' + '.join(sums)}")
 
+    # Воронка конверсии
+    since30 = now - 30 * 86400
+    u_new_30 = int(conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE joined >= ?", (since30,)).fetchone()["cnt"] or 0)
+    o30 = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END) AS paid, "
+        "SUM(CASE WHEN status IN ('expired', 'cancelled') THEN 1 ELSE 0 END) AS lost, "
+        "SUM(CASE WHEN status = 'paid' AND paid_via != 'stars' THEN 1 ELSE 0 END) AS rub_cnt, "
+        "COALESCE(SUM(CASE WHEN status = 'paid' AND paid_via != 'stars' THEN total ELSE 0 END), 0) AS rub_sum "
+        "FROM orders WHERE created >= ?",
+        (since30,),
+    ).fetchone()
+    o30_all = int(o30["total"] or 0)
+    o30_paid = int(o30["paid"] or 0)
+    o30_lost = int(o30["lost"] or 0)
+    o30_rub_cnt = int(o30["rub_cnt"] or 0)
+    o30_rub_sum = int(o30["rub_sum"] or 0)
+
+    u_total = int(conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] or 0)
+    u_ordered = int(conn.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM orders").fetchone()["cnt"] or 0)
+    u_paid = int(conn.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM orders WHERE status = 'paid'").fetchone()["cnt"] or 0)
+    u_base = max(u_total, u_ordered)
+
+    lines.append("\n<b>📈 Воронка</b>")
+    lines.append(
+        f"30 дней: новых людей {u_new_30} · заказов {o30_all} → оплачено {o30_paid} ({_pct(o30_paid, o30_all)}%)"
+        + (f" · отм./проср.: {o30_lost}" if o30_lost else "")
+    )
+    lines.append(
+        f"Всё время: зашли {u_base} → оформили {u_ordered} ({_pct(u_ordered, u_base)}%) → купили {u_paid} ({_pct(u_paid, u_base)}%)"
+    )
+    if o30_rub_cnt > 0:
+        lines.append(f"Средний чек (30 дн.): {round(o30_rub_sum / o30_rub_cnt)} {PAY_SIGN}")
+
     top: dict[str, list[int]] = {}
     rows = conn.execute(
         "SELECT items_json FROM orders WHERE status = 'paid' AND COALESCE(paid_at, created) >= ?",
-        (now - 30 * 86400,),
+        (since30,),
     ).fetchall()
     for r in rows:
         for it in json.loads(r["items_json"] or "[]"):
