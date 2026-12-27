@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import tempfile
 import time
@@ -110,7 +111,10 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             name TEXT NOT NULL DEFAULT '',
             username TEXT NOT NULL DEFAULT '',
             joined REAL NOT NULL,
-            unsub INTEGER NOT NULL DEFAULT 0
+            unsub INTEGER NOT NULL DEFAULT 0,
+            referrer_id INTEGER,
+            source TEXT NOT NULL DEFAULT '',
+            sub_promo TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_users_unsub ON users(unsub);
 
@@ -121,7 +125,9 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             limit_cnt INTEGER NOT NULL DEFAULT 0,
             used INTEGER NOT NULL DEFAULT 0,
             expires REAL NOT NULL DEFAULT 0,
-            min_total INTEGER NOT NULL DEFAULT 0
+            min_total INTEGER NOT NULL DEFAULT 0,
+            owner_id INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS orders (
@@ -141,6 +147,8 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             refunded_at REAL,
             reserved_until REAL,
             reminded INTEGER NOT NULL DEFAULT 0,
+            review_asked INTEGER NOT NULL DEFAULT 0,
+            ref_rewarded INTEGER NOT NULL DEFAULT 0,
             items_json TEXT NOT NULL DEFAULT '[]',
             pay_json TEXT NOT NULL DEFAULT '[]',
             delivered_json TEXT NOT NULL DEFAULT '[]'
@@ -149,6 +157,20 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders(user_id, created DESC);
         CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created DESC);
         CREATE INDEX IF NOT EXISTS idx_orders_promo_status ON orders(promo, status);
+
+        CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id TEXT UNIQUE NOT NULL,
+            user_id INTEGER NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            items_text TEXT NOT NULL DEFAULT '',
+            rating INTEGER NOT NULL,
+            comment TEXT NOT NULL DEFAULT '',
+            published INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            created REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_reviews_created ON reviews(created DESC);
 
         CREATE TABLE IF NOT EXISTS delivery_products (
             product_id TEXT PRIMARY KEY,
@@ -198,16 +220,35 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_mail_base_pid_hash ON mail_base(product_id, entry_hash);
         """
     )
-    issued_cols = {r["name"] for r in conn.execute("PRAGMA table_info(delivery_issued)").fetchall()}
-    for col_name, col_def in (
-        ("payload_json", "TEXT NOT NULL DEFAULT ''"),
-        ("order_id", "TEXT NOT NULL DEFAULT ''"),
-        ("buyer_id", "INTEGER"),
-        ("buyer_label", "TEXT NOT NULL DEFAULT ''"),
+    for tbl, cols in (
+        ("delivery_issued", (
+            ("payload_json", "TEXT NOT NULL DEFAULT ''"),
+            ("order_id", "TEXT NOT NULL DEFAULT ''"),
+            ("buyer_id", "INTEGER"),
+            ("buyer_label", "TEXT NOT NULL DEFAULT ''"),
+        )),
+        ("users", (
+            ("referrer_id", "INTEGER"),
+            ("source", "TEXT NOT NULL DEFAULT ''"),
+            ("sub_promo", "TEXT NOT NULL DEFAULT ''"),
+        )),
+        ("promos", (
+            ("owner_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("source", "TEXT NOT NULL DEFAULT ''"),
+        )),
+        ("orders", (
+            ("review_asked", "INTEGER NOT NULL DEFAULT 0"),
+            ("ref_rewarded", "INTEGER NOT NULL DEFAULT 0"),
+        )),
     ):
-        if col_name not in issued_cols:
-            conn.execute(f"ALTER TABLE delivery_issued ADD COLUMN {col_name} {col_def}")
-    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '2')")
+        existing_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        for col_name, col_def in cols:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referrer_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_source ON users(source)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_promos_owner ON promos(owner_id)")
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')")
     conn.commit()
     _conn = conn
     _migrate_legacy_json(conn)
@@ -410,6 +451,30 @@ def remind_after_minutes() -> int:
     return max(0, int(get_setting("remind_after_min", REMIND_AFTER_MIN)))
 
 
+def ref_percent() -> int:
+    return max(0, min(50, int(get_setting("ref_pct", 5))))
+
+
+def review_delay_minutes() -> int:
+    return max(0, min(2880, int(get_setting("review_delay_min", 120))))
+
+
+def review_channel() -> str:
+    return str(get_setting("review_channel", "") or "").strip()
+
+
+def sub_bonus_config() -> dict:
+    raw = get_setting("sub_bonus", {})
+    if not isinstance(raw, dict):
+        return {"channel": "", "link": "", "kind": "pct", "value": 10}
+    return {
+        "channel": str(raw.get("channel") or "").strip(),
+        "link": str(raw.get("link") or "").strip(),
+        "kind": "fix" if raw.get("kind") == "fix" else "pct",
+        "value": max(1, int(raw.get("value") or 10)),
+    }
+
+
 def get_sheet_map() -> dict[str, str]:
     raw = get_setting("sheet_map", {})
     if not isinstance(raw, dict):
@@ -506,6 +571,130 @@ def active_user_ids() -> list[int]:
     return [int(r["id"]) for r in rows]
 
 
+def set_user_referrer(user_id: int, referrer_id: int) -> bool:
+    """Фиксирует пригласившего один раз (first-touch): нельзя пригласить себя или привязаться после заказов."""
+    uid, rid = int(user_id), int(referrer_id)
+    if uid <= 0 or rid <= 0 or uid == rid:
+        return False
+    conn = get_conn()
+    with conn:
+        row = conn.execute("SELECT referrer_id FROM users WHERE id = ?", (uid,)).fetchone()
+        if row is None or row["referrer_id"] is not None:
+            return False
+        has_ord = conn.execute("SELECT 1 FROM orders WHERE user_id = ? LIMIT 1", (uid,)).fetchone()
+        if has_ord is not None:
+            return False
+        cur = conn.execute("UPDATE users SET referrer_id = ? WHERE id = ? AND referrer_id IS NULL", (rid, uid))
+        return cur.rowcount > 0
+
+
+def set_user_source(user_id: int, source: str) -> bool:
+    """Фиксирует UTM-метку источника (first-touch) при первом заходе по ?start=src_..."""
+    tag = (source or "").strip()[:32]
+    if not tag:
+        return False
+    conn = get_conn()
+    with conn:
+        cur = conn.execute("UPDATE users SET source = ? WHERE id = ? AND (source = '' OR source IS NULL)", (tag, int(user_id)))
+        return cur.rowcount > 0
+
+
+def get_user_marketing(user_id: int) -> dict:
+    uid = int(user_id)
+    conn = get_conn()
+    u = conn.execute("SELECT referrer_id, source, sub_promo FROM users WHERE id = ?", (uid,)).fetchone()
+    refs_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE referrer_id = ?", (uid,)).fetchone()["cnt"] or 0)
+    refs_buyers = int(
+        conn.execute(
+            "SELECT COUNT(DISTINCT o.user_id) AS cnt FROM orders o "
+            "JOIN users u ON u.id = o.user_id "
+            "WHERE u.referrer_id = ? AND o.status = 'paid'",
+            (uid,),
+        ).fetchone()["cnt"] or 0
+    )
+    return {
+        "referrer_id": int(u["referrer_id"]) if (u and u["referrer_id"] is not None) else None,
+        "source": (u["source"] or "") if u else "",
+        "sub_promo": (u["sub_promo"] or "") if u else "",
+        "referrals": refs_cnt,
+        "referral_buyers": refs_buyers,
+    }
+
+
+def _gen_unique_promo_code(conn: sqlite3.Connection, prefix: str) -> str:
+    for _ in range(20):
+        code = f"{prefix}-{secrets.token_hex(3).upper()}"
+        if conn.execute("SELECT 1 FROM promos WHERE code = ?", (code,)).fetchone() is None:
+            return code
+    return f"{prefix}-{secrets.token_hex(5).upper()}"
+
+
+def grant_referral_promo_for_order(order_id: str, now: float | None = None) -> dict | None:
+    """Атомарно создаёт личный промокод пригласившему (5% по умолчанию) за оплаченный заказ друга."""
+    pct = ref_percent()
+    if pct <= 0:
+        return None
+    now = now or time.time()
+    conn = get_conn()
+    with conn:
+        o = conn.execute(
+            "SELECT id, user_id, total, status, ref_rewarded FROM orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        if not o or o["status"] != "paid" or int(o["ref_rewarded"] or 0) != 0:
+            return None
+        total = int(o["total"] or 0)
+        if total <= 0:
+            return None
+        buyer_id = int(o["user_id"])
+        u = conn.execute("SELECT referrer_id FROM users WHERE id = ?", (buyer_id,)).fetchone()
+        if not u or u["referrer_id"] is None:
+            return None
+        referrer_id = int(u["referrer_id"])
+        if referrer_id <= 0 or referrer_id == buyer_id:
+            return None
+        reward = max(1, (total * pct) // 100)
+        code = _gen_unique_promo_code(conn, "REF")
+        expires = now + 60 * 86400
+        conn.execute(
+            "INSERT INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source) "
+            "VALUES(?, 'fix', ?, 1, 0, ?, 0, ?, 'ref')",
+            (code, reward, expires, referrer_id),
+        )
+        conn.execute("UPDATE orders SET ref_rewarded = 1 WHERE id = ?", (order_id,))
+    return {"referrer_id": referrer_id, "code": code, "value": reward, "pct": pct, "order_id": order_id}
+
+
+def claim_sub_bonus_promo(user_id: int, kind: str, value: int, now: float | None = None) -> tuple[str, bool]:
+    """Выдаёт один личный промокод пользователю за подписку на канал (повторно возвращает уже выданный)."""
+    uid = int(user_id)
+    now = now or time.time()
+    conn = get_conn()
+    with conn:
+        row = conn.execute("SELECT sub_promo FROM users WHERE id = ?", (uid,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(id, name, username, joined, unsub) VALUES(?, '', '', ?, 0)",
+                (uid, now),
+            )
+            existing = ""
+        else:
+            existing = (row["sub_promo"] or "").strip()
+        if existing:
+            return existing, False
+        code = _gen_unique_promo_code(conn, "SUB")
+        expires = now + 30 * 86400
+        k = "fix" if kind == "fix" else "pct"
+        v = max(1, int(value))
+        conn.execute(
+            "INSERT INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source) "
+            "VALUES(?, ?, ?, 1, 0, ?, 0, ?, 'sub')",
+            (code, k, v, expires, uid),
+        )
+        conn.execute("UPDATE users SET sub_promo = ? WHERE id = ?", (code, uid))
+    return code, True
+
+
 # ---------- промокоды ----------
 
 def _row_to_promo(row: sqlite3.Row) -> dict:
@@ -517,6 +706,8 @@ def _row_to_promo(row: sqlite3.Row) -> dict:
         "used": int(row["used"]),
         "expires": float(row["expires"]),
         "min_total": int(row["min_total"]),
+        "owner_id": int(row["owner_id"] or 0),
+        "source": row["source"] or "",
     }
 
 
@@ -525,8 +716,23 @@ def get_promo(code: str) -> dict | None:
     return _row_to_promo(row) if row else None
 
 
-def list_promos() -> list[dict]:
-    rows = get_conn().execute("SELECT * FROM promos ORDER BY code ASC").fetchall()
+def list_promos(include_personal: bool = False) -> list[dict]:
+    if include_personal:
+        rows = get_conn().execute("SELECT * FROM promos ORDER BY code ASC").fetchall()
+    else:
+        rows = get_conn().execute("SELECT * FROM promos WHERE owner_id = 0 ORDER BY code ASC").fetchall()
+    return [_row_to_promo(r) for r in rows]
+
+
+def list_user_personal_promos(user_id: int, now: float | None = None) -> list[dict]:
+    now = now or time.time()
+    rows = get_conn().execute(
+        "SELECT * FROM promos WHERE owner_id = ? "
+        "AND (limit_cnt = 0 OR used < limit_cnt) "
+        "AND (expires = 0 OR expires > ?) "
+        "ORDER BY expires ASC, code ASC",
+        (int(user_id), now),
+    ).fetchall()
     return [_row_to_promo(r) for r in rows]
 
 
@@ -534,8 +740,8 @@ def save_promo(promo: dict) -> None:
     conn = get_conn()
     with conn:
         conn.execute(
-            "INSERT OR REPLACE INTO promos(code, kind, value, limit_cnt, used, expires, min_total) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 promo["code"],
                 promo["kind"],
@@ -544,6 +750,8 @@ def save_promo(promo: dict) -> None:
                 int(promo.get("used", 0)),
                 float(promo.get("expires", 0)),
                 int(promo.get("min_total", 0)),
+                int(promo.get("owner_id", 0)),
+                str(promo.get("source") or ""),
             ),
         )
 
@@ -614,10 +822,17 @@ def save_order(order: dict) -> None:
 
 def _upsert_order_in_tx(conn: sqlite3.Connection, order: dict) -> None:
     conn.execute(
-        "INSERT OR REPLACE INTO orders("
+        "INSERT INTO orders("
         "id, user_id, who, text, total, stars, promo, discount, status, paid_via, stars_charge, "
         "created, paid_at, refunded_at, reserved_until, reminded, items_json, pay_json, delivered_json"
-        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "user_id=excluded.user_id, who=excluded.who, text=excluded.text, total=excluded.total, "
+        "stars=excluded.stars, promo=excluded.promo, discount=excluded.discount, status=excluded.status, "
+        "paid_via=excluded.paid_via, stars_charge=excluded.stars_charge, created=excluded.created, "
+        "paid_at=excluded.paid_at, refunded_at=excluded.refunded_at, reserved_until=excluded.reserved_until, "
+        "reminded=excluded.reminded, items_json=excluded.items_json, pay_json=excluded.pay_json, "
+        "delivered_json=excluded.delivered_json",
         (
             order["id"],
             int(order["user_id"]),
@@ -640,6 +855,151 @@ def _upsert_order_in_tx(conn: sqlite3.Connection, order: dict) -> None:
             json.dumps(order.get("delivered") or [], ensure_ascii=False),
         ),
     )
+
+
+def list_orders_needing_review(delay_sec: int, now: float | None = None, limit: int = 20) -> list[dict]:
+    now = now or time.time()
+    rows = get_conn().execute(
+        "SELECT * FROM orders WHERE status = 'paid' AND review_asked = 0 "
+        "AND COALESCE(paid_at, created) <= ? AND COALESCE(paid_at, created) >= ? "
+        "ORDER BY COALESCE(paid_at, created) ASC LIMIT ?",
+        (now - max(0, int(delay_sec)), now - 7 * 86400, int(limit)),
+    ).fetchall()
+    return [_row_to_order(r) for r in rows]
+
+
+def mark_order_review_asked(order_id: str) -> None:
+    conn = get_conn()
+    with conn:
+        conn.execute("UPDATE orders SET review_asked = 1 WHERE id = ?", (order_id,))
+
+
+# ---------- отзывы и источники трафика ----------
+
+def _row_to_review(r: sqlite3.Row) -> dict:
+    return {
+        "id": int(r["id"]),
+        "order_id": r["order_id"],
+        "user_id": int(r["user_id"]),
+        "author": r["author"] or "",
+        "items_text": r["items_text"] or "",
+        "rating": int(r["rating"]),
+        "comment": r["comment"] or "",
+        "published": bool(r["published"]),
+        "hidden": bool(r["hidden"]),
+        "created": float(r["created"]),
+    }
+
+
+def save_review(
+    order_id: str,
+    user_id: int,
+    author: str,
+    items_text: str,
+    rating: int,
+    comment: str = "",
+) -> dict:
+    now = time.time()
+    rval = max(1, min(5, int(rating)))
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "INSERT INTO reviews(order_id, user_id, author, items_text, rating, comment, published, hidden, created) "
+            "VALUES(?, ?, ?, ?, ?, ?, 0, 0, ?) "
+            "ON CONFLICT(order_id) DO UPDATE SET rating=excluded.rating, "
+            "comment=CASE WHEN excluded.comment != '' THEN excluded.comment ELSE reviews.comment END, "
+            "author=excluded.author, items_text=excluded.items_text",
+            (order_id, int(user_id), (author or "")[:80], (items_text or "")[:200], rval, (comment or "")[:600], now),
+        )
+        conn.execute("UPDATE orders SET review_asked = 1 WHERE id = ?", (order_id,))
+        row = conn.execute("SELECT * FROM reviews WHERE order_id = ?", (order_id,)).fetchone()
+    return _row_to_review(row)
+
+
+def get_review(review_id: int) -> dict | None:
+    row = get_conn().execute("SELECT * FROM reviews WHERE id = ?", (int(review_id),)).fetchone()
+    return _row_to_review(row) if row else None
+
+
+def get_review_by_order(order_id: str) -> dict | None:
+    row = get_conn().execute("SELECT * FROM reviews WHERE order_id = ?", (order_id,)).fetchone()
+    return _row_to_review(row) if row else None
+
+
+def set_review_status(review_id: int, published: bool | None = None, hidden: bool | None = None) -> None:
+    conn = get_conn()
+    with conn:
+        if published is not None:
+            conn.execute("UPDATE reviews SET published = ? WHERE id = ?", (1 if published else 0, int(review_id)))
+        if hidden is not None:
+            conn.execute("UPDATE reviews SET hidden = ? WHERE id = ?", (1 if hidden else 0, int(review_id)))
+
+
+def list_recent_reviews(limit: int = 10) -> list[dict]:
+    rows = get_conn().execute("SELECT * FROM reviews ORDER BY created DESC LIMIT ?", (int(limit),)).fetchall()
+    return [_row_to_review(r) for r in rows]
+
+
+def review_summary() -> dict:
+    row = get_conn().execute(
+        "SELECT COUNT(*) AS cnt, AVG(rating) AS avg_r, "
+        "SUM(CASE WHEN published = 1 THEN 1 ELSE 0 END) AS pub "
+        "FROM reviews WHERE hidden = 0"
+    ).fetchone()
+    cnt = int(row["cnt"] or 0)
+    return {
+        "count": cnt,
+        "avg": round(float(row["avg_r"]), 1) if cnt and row["avg_r"] is not None else 0.0,
+        "published": int(row["pub"] or 0),
+    }
+
+
+def sources_stats(limit: int = 15) -> list[dict]:
+    """Аналитика по UTM-меткам (?start=src_...) и реферальным переходам."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT u.source AS src, "
+        "COUNT(DISTINCT u.id) AS users, "
+        "COUNT(DISTINCT CASE WHEN o.status = 'paid' THEN o.user_id END) AS buyers, "
+        "SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END) AS orders, "
+        "COALESCE(SUM(CASE WHEN o.status = 'paid' AND o.paid_via != 'stars' THEN o.total ELSE 0 END), 0) AS rub, "
+        "COALESCE(SUM(CASE WHEN o.status = 'paid' AND o.paid_via = 'stars' THEN o.stars ELSE 0 END), 0) AS stars "
+        "FROM users u LEFT JOIN orders o ON o.user_id = u.id "
+        "WHERE u.source != '' "
+        "GROUP BY u.source "
+        "ORDER BY rub DESC, orders DESC, users DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    out = [
+        {
+            "source": r["src"],
+            "users": int(r["users"] or 0),
+            "buyers": int(r["buyers"] or 0),
+            "orders": int(r["orders"] or 0),
+            "rub": int(r["rub"] or 0),
+            "stars": int(r["stars"] or 0),
+        }
+        for r in rows
+    ]
+    ref_row = conn.execute(
+        "SELECT COUNT(DISTINCT u.id) AS users, "
+        "COUNT(DISTINCT CASE WHEN o.status = 'paid' THEN o.user_id END) AS buyers, "
+        "SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END) AS orders, "
+        "COALESCE(SUM(CASE WHEN o.status = 'paid' AND o.paid_via != 'stars' THEN o.total ELSE 0 END), 0) AS rub, "
+        "COALESCE(SUM(CASE WHEN o.status = 'paid' AND o.paid_via = 'stars' THEN o.stars ELSE 0 END), 0) AS stars "
+        "FROM users u LEFT JOIN orders o ON o.user_id = u.id "
+        "WHERE u.referrer_id IS NOT NULL"
+    ).fetchone()
+    if ref_row and int(ref_row["users"] or 0) > 0:
+        out.append({
+            "source": "👥 Рефералы",
+            "users": int(ref_row["users"] or 0),
+            "buyers": int(ref_row["buyers"] or 0),
+            "orders": int(ref_row["orders"] or 0),
+            "rub": int(ref_row["rub"] or 0),
+            "stars": int(ref_row["stars"] or 0),
+        })
+    return out
 
 
 def list_pending_orders() -> list[dict]:
@@ -1417,7 +1777,7 @@ def stats_text(now: float | None = None) -> str:
 
 def has_backup_data() -> bool:
     conn = get_conn()
-    for tbl in ("orders", "delivery_products", "delivery_items", "users", "promos", "mail_base"):
+    for tbl in ("orders", "delivery_products", "delivery_items", "users", "promos", "mail_base", "reviews"):
         if conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone():
             return True
     return False
