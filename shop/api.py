@@ -39,6 +39,7 @@ from shop.storage import (
     save_order,
     stars_enabled,
     sub_bonus_config,
+    support_contact,
     touch_user,
     update_order_status,
 )
@@ -305,7 +306,13 @@ async def api_my(request: web.Request) -> web.Response:
             "link": sub_cfg["link"],
         },
     }
-    return web.json_response({"orders": rows, "marketing": marketing})
+    sup_label, sup_url = support_contact()
+    return web.json_response({
+        "orders": rows,
+        "marketing": marketing,
+        "support_url": sup_url,
+        "support_label": sup_label,
+    })
 
 
 async def api_resend(request: web.Request) -> web.Response:
