@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import quote
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -21,12 +22,23 @@ from shop.payments import (
     place_order,
     send_stars_invoice,
 )
-from shop.state import alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
+from shop.state import STATE, alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
+    claim_sub_bonus_promo,
     get_order,
+    get_promo,
+    get_review_by_order,
+    get_user_marketing,
     list_user_orders,
+    list_user_personal_promos,
+    ref_percent,
+    review_channel,
+    save_review,
+    set_user_referrer,
+    set_user_source,
     set_user_unsub,
+    sub_bonus_config,
     touch_user,
     update_order_status,
 )
@@ -36,6 +48,10 @@ router = Router()
 
 class Support(StatesGroup):
     msg = State()
+
+
+class Review(StatesGroup):
+    comment = State()
 
 
 def parse_deeplink_items(raw: str, catalog: dict) -> list[dict]:
@@ -75,12 +91,33 @@ def parse_deeplink_items(raw: str, catalog: dict) -> list[dict]:
 @router.message(CommandStart(deep_link=True))
 async def start_link(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
     touch_user(message.from_user)
-    args = command.args or ""
+    args = (command.args or "").strip()
     if args == "support":
         await support_start(message, state)
         return
     if args == "my":
+        await state.clear()
         await my_purchases(message)
+        return
+    if args == "ref":
+        await state.clear()
+        await cmd_ref(message)
+        return
+    if args == "bonus":
+        await state.clear()
+        await cmd_bonus(message)
+        return
+    if args.startswith("ref_"):
+        raw_rid = args[4:]
+        if raw_rid.isdigit():
+            set_user_referrer(message.from_user.id, int(raw_rid))
+        await start(message, state)
+        return
+    if args.startswith("src_"):
+        tag = re.sub(r"[^A-Za-z0-9_-]", "", args[4:])[:32]
+        if tag:
+            set_user_source(message.from_user.id, tag)
+        await start(message, state)
         return
     if not args.startswith("o_"):
         await start(message, state)
@@ -151,6 +188,271 @@ async def again_button(call: CallbackQuery, bot: Bot) -> None:
         return
     await call.answer("Отправляю…")
     await send_parts(bot, call.from_user.id, order["delivered"])
+
+
+def _sub_bonus_label(cfg: dict) -> str:
+    return f"-{cfg['value']}%" if cfg["kind"] == "pct" else f"-{cfg['value']} {PAY_SIGN}"
+
+
+def _sub_bonus_keyboard(cfg: dict, include_check: bool = True) -> InlineKeyboardMarkup | None:
+    rows = []
+    link = (cfg.get("link") or "").strip()
+    if link.startswith(("https://", "http://", "tg://")):
+        rows.append([InlineKeyboardButton(text="📢 Перейти в канал", url=link)])
+    if include_check:
+        rows.append([InlineKeyboardButton(text="✅ Проверить подписку и забрать скидку", callback_data="sub:check")])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+@router.message(Command("ref"))
+async def cmd_ref(message: Message) -> None:
+    touch_user(message.from_user)
+    uid = message.from_user.id
+    mkt = get_user_marketing(uid)
+    pct = ref_percent()
+    bot_uname = STATE.get("username") or ""
+    link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
+    promos = list_user_personal_promos(uid)
+
+    lines = ["👥 <b>Реферальная программа и бонусы</b>\n"]
+    if pct > 0:
+        lines.append(
+            f"Делитесь своей ссылкой с друзьями — за каждый их оплаченный заказ вы получите "
+            f"персональный промокод на <b>{pct}%</b> от суммы заказа."
+        )
+        if link:
+            lines.append(f"\n🔗 Ваша ссылка (нажмите, чтобы скопировать):\n<code>{html.escape(link)}</code>")
+        lines.append(f"\nПриглашено друзей: <b>{mkt['referrals']}</b> · Из них купили: <b>{mkt['referral_buyers']}</b>")
+    else:
+        lines.append("Реферальная программа сейчас временно приостановлена.")
+
+    if promos:
+        lines.append("\n🎟 <b>Ваши активные промокоды:</b>")
+        for p in promos[:10]:
+            lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
+            exp = f" · до {time.strftime('%d.%m', time.localtime(p['expires']))}" if p.get("expires") else ""
+            lines.append(f"• <code>{html.escape(p['code'])}</code> ({lbl}{exp})")
+        lines.append("\n<i>Введите код в корзине при следующем заказе — он работает только у вас.</i>")
+    else:
+        lines.append("\nАктивных персональных промокодов пока нет.")
+
+    kb = None
+    if pct > 0 and link:
+        share_url = (
+            "https://t.me/share/url?url="
+            + quote(link, safe="")
+            + "&text="
+            + quote("Загляни в этот магазин 👇", safe="")
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)]])
+    await message.answer("\n".join(lines), reply_markup=kb)
+
+
+@router.message(Command("bonus"))
+async def cmd_bonus(message: Message) -> None:
+    touch_user(message.from_user)
+    cfg = sub_bonus_config()
+    if not cfg["channel"]:
+        await message.answer("🎁 Акция с бонусом за подписку на канал сейчас не активна. Посмотреть реферальные бонусы: /ref")
+        return
+    mkt = get_user_marketing(message.from_user.id)
+    if mkt["sub_promo"]:
+        code = mkt["sub_promo"]
+        p = get_promo(code)
+        now = time.time()
+        if p and (not p.get("limit") or p.get("used", 0) < p["limit"]) and (not p.get("expires") or now < p["expires"]):
+            lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
+            await message.answer(
+                f"🎁 Вы уже получили бонус за подписку!\n\n"
+                f"🎟 Ваш промокод: <code>{html.escape(code)}</code> ({lbl})\n"
+                "Введите его в корзине при оформлении заказа."
+            )
+        else:
+            await message.answer(
+                f"🎁 Вы уже получали бонусный промокод за подписку (<code>{html.escape(code)}</code>) — "
+                "он уже использован или истёк.\nПриглашайте друзей и получайте новые скидки: /ref"
+            )
+        return
+    lbl = _sub_bonus_label(cfg)
+    await message.answer(
+        f"🎁 <b>Бонус за подписку на канал</b>\n\n"
+        f"Подпишитесь на наш канал и нажмите кнопку проверки — бот сразу выдаст персональный промокод "
+        f"на <b>{lbl}</b> (одноразовый, действует 30 дней).",
+        reply_markup=_sub_bonus_keyboard(cfg),
+    )
+
+
+@router.callback_query(F.data == "sub:check")
+async def sub_check_button(call: CallbackQuery, bot: Bot) -> None:
+    touch_user(call.from_user)
+    if not check_rate_limit("sub_check", call.from_user.id, 6, 60):
+        await call.answer("Слишком много проверок. Подождите минуту.", show_alert=True)
+        return
+    cfg = sub_bonus_config()
+    if not cfg["channel"]:
+        await call.answer("Акция сейчас отключена.", show_alert=True)
+        return
+    mkt = get_user_marketing(call.from_user.id)
+    if mkt["sub_promo"]:
+        await call.answer("Вы уже получали этот промокод.", show_alert=True)
+        try:
+            await call.message.edit_text(
+                f"🎁 Вы уже получили промокод за подписку: <code>{html.escape(mkt['sub_promo'])}</code>\n"
+                "Введите его в корзине при оформлении заказа."
+            )
+        except Exception:
+            pass
+        return
+    try:
+        member = await bot.get_chat_member(cfg["channel"], call.from_user.id)
+    except Exception as e:
+        logging.warning("Не удалось проверить подписку на %s для %s: %s", cfg["channel"], call.from_user.id, e)
+        await alert_admin(
+            "sub_check",
+            f"Не удалось проверить подписку на канал {cfg['channel']} (проверьте, что бот добавлен в админы канала): {e}",
+        )
+        await call.answer("Не удалось проверить подписку. Попробуйте чуть позже.", show_alert=True)
+        return
+    raw_status = getattr(member, "status", "")
+    status = str(getattr(raw_status, "value", raw_status)).lower()
+    is_member = status in ("member", "administrator", "creator") or (
+        status == "restricted" and bool(getattr(member, "is_member", False))
+    )
+    if not is_member:
+        await call.answer("Похоже, вы ещё не подписаны на канал. Подпишитесь и нажмите снова.", show_alert=True)
+        return
+    code, created = claim_sub_bonus_promo(call.from_user.id, cfg["kind"], cfg["value"])
+    lbl = _sub_bonus_label(cfg)
+    await call.answer("🎉 Промокод выдан!" if created else "Вы уже получали этот промокод.")
+    msg_text = (
+        f"🎉 <b>Спасибо за подписку!</b>\n\n"
+        f"Ваш персональный промокод на <b>{lbl}</b>:\n"
+        f"🎟 <code>{html.escape(code)}</code>\n\n"
+        "Код одноразовый, действует 30 дней и работает только у вас — введите его в корзине магазина."
+    )
+    try:
+        await call.message.edit_text(msg_text)
+    except Exception:
+        await call.message.answer(msg_text)
+
+
+async def _notify_admin_review(bot: Bot, rev: dict) -> None:
+    stars = "⭐" * rev["rating"]
+    comment_s = f"\n\n💬 {html.escape(rev['comment'])}" if rev.get("comment") else "\n\n<i>Без комментария</i>"
+    chan = review_channel()
+    hint = "" if chan else "\n\n<i>Канал для публикации пока не указан: задайте /reviewchan @канал</i>"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="📢 Опубликовать в канал", callback_data=f"admrev:pub:{rev['id']}"),
+        InlineKeyboardButton(text="🙈 Скрыть", callback_data=f"admrev:hide:{rev['id']}"),
+    ]])
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"⭐ <b>Новый отзыв #{rev['id']}</b> ({stars})\n"
+            f"Заказ: <code>{html.escape(rev['order_id'])}</code> · "
+            f"Покупатель: {html.escape(rev['author'] or 'Покупатель')} (ID <code>{rev['user_id']}</code>)\n"
+            f"Товар: {html.escape(rev['items_text'] or '—')}{comment_s}{hint}",
+            reply_markup=kb,
+        )
+    except Exception:
+        logging.exception("Не удалось отправить отзыв #%s админу", rev["id"])
+
+
+@router.callback_query(F.data.startswith("rev:skip:"))
+async def review_skip_button(call: CallbackQuery, state: FSMContext) -> None:
+    oid = call.data.split(":", 2)[2]
+    order = get_order(oid)
+    if not order or order["user_id"] != call.from_user.id:
+        await call.answer("Заказ не найден.", show_alert=True)
+        return
+    if await state.get_state() == Review.comment.state:
+        await state.clear()
+    await call.answer("Хорошо!")
+    try:
+        await call.message.edit_text("Хорошо, спасибо за покупку! Если появятся вопросы — напишите в /support.")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("rev:rate:"))
+async def review_rate_button(call: CallbackQuery, state: FSMContext) -> None:
+    parts = call.data.split(":", 3)
+    if len(parts) != 4 or not parts[3].isdigit():
+        await call.answer()
+        return
+    oid, rating = parts[2], int(parts[3])
+    if not 1 <= rating <= 5:
+        await call.answer()
+        return
+    order = get_order(oid)
+    if not order or order["user_id"] != call.from_user.id or order["status"] != "paid":
+        await call.answer("Не удалось найти оплаченный заказ.", show_alert=True)
+        return
+    author = (call.from_user.first_name or "Покупатель").strip()[:40]
+    items_text = ", ".join(f"{i['name']} × {i['qty']}" for i in order.get("items", []))[:200] or f"Заказ №{oid}"
+    rev = save_review(oid, call.from_user.id, author, items_text, rating)
+    await state.set_state(Review.comment)
+    await state.update_data(review_oid=oid, review_id=rev["id"])
+    await call.answer(f"Оценка {rating}⭐ сохранена!")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Отправить без комментария", callback_data=f"rev:done:{oid}"),
+    ]])
+    try:
+        await call.message.edit_text(
+            f"Спасибо за оценку <b>{'⭐' * rating}</b> по заказу №{oid}!\n\n"
+            "Напишите пару слов о покупке одним сообщением (или нажмите кнопку ниже, чтобы отправить без текста):",
+            reply_markup=kb,
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("rev:done:"))
+async def review_done_button(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    oid = call.data.split(":", 2)[2]
+    rev = get_review_by_order(oid)
+    if not rev or rev["user_id"] != call.from_user.id:
+        await call.answer("Отзыв не найден.", show_alert=True)
+        return
+    if await state.get_state() == Review.comment.state:
+        await state.clear()
+    await call.answer("Спасибо за отзыв!")
+    try:
+        await call.message.edit_text(
+            f"✅ <b>Спасибо за вашу оценку ({'⭐' * rev['rating']})!</b> Будем рады видеть вас снова."
+        )
+    except Exception:
+        pass
+    if check_rate_limit("rev_notify", (call.from_user.id, oid), 1, 300):
+        await _notify_admin_review(bot, rev)
+
+
+@router.message(Review.comment)
+async def review_comment_received(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.text and message.text.startswith("/"):
+        await message.answer("Напишите комментарий к заказу текстом или отмените: /cancel")
+        return
+    if not message.text or not message.text.strip():
+        await message.answer("Пожалуйста, напишите отзыв текстом или нажмите /cancel.")
+        return
+    data = await state.get_data()
+    oid = str(data.get("review_oid") or "")
+    await state.clear()
+    existing = get_review_by_order(oid) if oid else None
+    if not existing or existing["user_id"] != message.from_user.id:
+        await message.answer("✅ Спасибо за отзыв!")
+        return
+    rev = save_review(
+        oid,
+        message.from_user.id,
+        existing["author"],
+        existing["items_text"],
+        existing["rating"],
+        comment=message.text.strip()[:600],
+    )
+    await message.answer(f"✅ <b>Спасибо за отзыв ({'⭐' * rev['rating']})!</b> Будем рады видеть вас снова.")
+    if check_rate_limit("rev_notify", (message.from_user.id, oid), 1, 300):
+        await _notify_admin_review(bot, rev)
 
 
 @router.message(Command("support"))
