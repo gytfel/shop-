@@ -16,7 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 CATALOG_FILE = ROOT_DIR / "products.json"
 INDEX_FILE = ROOT_DIR / "index.html"
 
-STATE: dict = {"username": ""}   # имя бота, экземпляр Bot, флаги вебхука
+STATE: dict = {"username": "", "started_at": time.time()}   # имя бота, экземпляр Bot, флаги вебхука
 ORDER_LOCKS: dict[str, asyncio.Lock] = {}
 BACKGROUND: set = set()
 ERROR_ALERTS: dict[str, float] = {}

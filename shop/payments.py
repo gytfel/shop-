@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import asyncio
 import html
 import logging
@@ -161,9 +162,46 @@ async def platega_create(order: dict, code: int, buyer) -> tuple[str, str]:
     return data["transactionId"], data["redirect"]
 
 
-async def platega_paid(tx_id: str) -> bool:
+def _verify_amount_currency(raw_amount, raw_currency, expected_amount: int, expected_currency: str = PAY_CURRENCY) -> tuple[bool, str]:
+    """Проверяет, что сумма платежа >= суммы заказа и валюта совпадает."""
+    cur = str(raw_currency or "").strip().upper()
+    if cur != expected_currency.upper():
+        return False, f"валюта {cur or '—'} вместо {expected_currency}"
+    try:
+        actual = Decimal(str(raw_amount).strip())
+        if not actual.is_finite():
+            raise InvalidOperation
+    except (InvalidOperation, ValueError, TypeError):
+        return False, f"некорректная сумма ({raw_amount!r})"
+    expected = Decimal(int(expected_amount))
+    if actual < expected:
+        return False, f"сумма {actual} меньше ожидаемой {expected} {expected_currency}"
+    return True, ""
+
+
+async def platega_paid(
+    tx_id: str,
+    expected_amount: int | None = None,
+    expected_order_id: str | None = None,
+) -> bool:
     data = await http_json("GET", f"{PLATEGA_URL}/transaction/{tx_id}", headers=PLATEGA_HEADERS)
-    return data.get("status") == "CONFIRMED"
+    if data.get("status") != "CONFIRMED":
+        return False
+    if expected_order_id is not None and data.get("payload") not in (None, ""):
+        if str(data["payload"]) != str(expected_order_id):
+            msg = f"Platega tx {tx_id}: payload {data['payload']!r} != заказа {expected_order_id}"
+            logging.warning(msg)
+            await alert_admin(f"mismatch:pl:{tx_id}", msg)
+            return False
+    if expected_amount is not None:
+        pd = data.get("paymentDetails") if isinstance(data.get("paymentDetails"), dict) else data
+        ok, reason = _verify_amount_currency(pd.get("amount"), pd.get("currency"), expected_amount, PAY_CURRENCY)
+        if not ok:
+            msg = f"Platega tx {tx_id} (заказ №{expected_order_id or '?'}): несовпадение платежа — {reason}"
+            logging.warning(msg)
+            await alert_admin(f"mismatch:pl:{tx_id}", msg)
+            return False
+    return True
 
 
 async def crypto_create(order: dict) -> tuple[int, str]:
@@ -180,13 +218,38 @@ async def crypto_create(order: dict) -> tuple[int, str]:
     return invoice["invoice_id"], invoice["bot_invoice_url"]
 
 
-async def crypto_paid(invoice_id: int) -> bool:
+async def crypto_paid(
+    invoice_id: int,
+    expected_amount: int | None = None,
+    expected_order_id: str | None = None,
+) -> bool:
     data = await http_json(
         "GET", f"{CRYPTOPAY_API}/getInvoices", params={"invoice_ids": str(invoice_id)}, headers=CRYPTO_HEADERS
     )
     result = data["result"]
     items = result["items"] if isinstance(result, dict) else result
-    return bool(items) and items[0]["status"] == "paid"
+    if not items or items[0].get("status") != "paid":
+        return False
+    inv = items[0]
+    if expected_order_id is not None and inv.get("payload") not in (None, ""):
+        if str(inv["payload"]) != str(expected_order_id):
+            msg = f"CryptoBot #{invoice_id}: payload {inv['payload']!r} != заказа {expected_order_id}"
+            logging.warning(msg)
+            await alert_admin(f"mismatch:cr:{invoice_id}", msg)
+            return False
+    if expected_amount is not None:
+        if inv.get("currency_type") != "fiat":
+            msg = f"CryptoBot #{invoice_id} (заказ №{expected_order_id or '?'}): currency_type={inv.get('currency_type')!r} вместо 'fiat'"
+            logging.warning(msg)
+            await alert_admin(f"mismatch:cr:{invoice_id}", msg)
+            return False
+        ok, reason = _verify_amount_currency(inv.get("amount"), inv.get("fiat"), expected_amount, PAY_CURRENCY)
+        if not ok:
+            msg = f"CryptoBot #{invoice_id} (заказ №{expected_order_id or '?'}): несовпадение платежа — {reason}"
+            logging.warning(msg)
+            await alert_admin(f"mismatch:cr:{invoice_id}", msg)
+            return False
+    return True
 
 
 async def create_payment(order: dict, method: str, buyer) -> str:
@@ -204,12 +267,14 @@ async def create_payment(order: dict, method: str, buyer) -> str:
 
 
 async def order_paid_via(order: dict) -> str | None:
+    expected_total = int(order.get("total") or 0)
+    oid = str(order.get("id") or "")
     for p in order.get("pay", []):
         try:
             if p["m"] == "crypto":
-                paid = await crypto_paid(p["id"])
+                paid = await crypto_paid(p["id"], expected_amount=expected_total, expected_order_id=oid)
             elif time.time() - p["t"] < 1800:   # счёт Platega живёт 15 минут
-                paid = await platega_paid(p["id"])
+                paid = await platega_paid(p["id"], expected_amount=expected_total, expected_order_id=oid)
             else:
                 continue
         except Exception as e:
