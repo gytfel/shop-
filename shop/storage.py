@@ -427,18 +427,39 @@ def set_sheet_map(sheet: str, pid: str | None) -> dict[str, str]:
     return cur
 
 
+SOLD_ONLY_WORDS = ("продан", "продана", "продано", "sold")
+ACTIVE_STATUS_WORDS = ("в наличии", "свободен", "свободна", "свободно", "активен", "активна", "active", "available")
 SOLD_STATUS_WORDS = (
-    "продан", "продана", "продано", "sold",
-    "занят", "занята", "использован", "использована",
-    "бан", "забанен", "banned", "недоступен", "отмена", "возврат",
+    *SOLD_ONLY_WORDS,
+    "пауза", "pause", "стоп", "stop", "снят", "снята", "снято", "выкл", "off",
+    "резерв", "занят", "занята", "использован", "использована",
+    "бан", "забанен", "banned", "брак", "недоступен", "недоступна",
+    "отмена", "возврат", "закрыт", "закрыта",
 )
 
 
+def is_real_sold_status(val: str) -> bool:
+    """True только для фактически проданных строк (защищены от перезаписи при загрузке старого файла)."""
+    s = (val or "").strip().lower()
+    if not s:
+        return False
+    return any(w in s for w in SOLD_ONLY_WORDS)
+
+
 def is_sold_status(val: str) -> bool:
+    """True для всех статусов, при которых аккаунт нельзя продавать (продан, пауза, бан, занят и т.д.)."""
     s = (val or "").strip().lower()
     if not s:
         return False
     return any(w in s for w in SOLD_STATUS_WORDS)
+
+
+def _normalize_import_status(val: str) -> str:
+    """Убирает динамическую метку «в наличии» при импорте, чтобы статус склада всегда считался по факту."""
+    s = (val or "").strip()
+    if s.lower() in ACTIVE_STATUS_WORDS:
+        return ""
+    return s
 
 
 # ---------- пользователи ----------
@@ -903,7 +924,7 @@ def upsert_mail_base_rows(
             mail_pw = str(row.get("mail_password") or "")
             svc_pw = str(row.get("service_password") or "")
             plan = str(row.get("plan") or "")
-            status = str(row.get("status") or "").strip()
+            status = _normalize_import_status(str(row.get("status") or ""))
             date_info = str(row.get("date_info") or "").strip()
             buyer = str(row.get("buyer") or "").strip()
             note = str(row.get("note") or "").strip()
@@ -945,7 +966,7 @@ def upsert_mail_base_rows(
                 stats["dupes"] += 1
                 continue
 
-            if is_sold_status(existing["status"]):
+            if is_real_sold_status(existing["status"]):
                 stats["kept_sold"] += 1
                 continue
 
@@ -1018,6 +1039,44 @@ def list_mail_base(sheet: str | None = None) -> dict[str, list[dict]]:
 def mail_base_count() -> int:
     row = get_conn().execute("SELECT COUNT(*) AS cnt FROM mail_base").fetchone()
     return int(row["cnt"] or 0)
+
+
+def remove_delivery_items_by_hashes(pairs: list[tuple[str, str]]) -> int:
+    """Удаляет конкретные (product_id, entry_hash) из очереди продаж (delivery_items) одной транзакцией."""
+    uniq = {(str(pid), str(eh)) for pid, eh in pairs if pid and eh}
+    if not uniq:
+        return 0
+    conn = get_conn()
+    removed = 0
+    with conn:
+        for pid, eh in uniq:
+            cur = conn.execute(
+                "DELETE FROM delivery_items WHERE product_id = ? AND entry_hash = ?",
+                (pid, eh),
+            )
+            removed += cur.rowcount
+    return removed
+
+
+def clear_mail_base_sync_links(sheet: str, email_keys: list[str]) -> None:
+    """Сбрасывает entry_hash у снятых с продажи непроданных строк mail_base."""
+    if not email_keys:
+        return
+    conn = get_conn()
+    now = time.time()
+    with conn:
+        for email_key in email_keys:
+            ekey = email_key.lower()
+            cur = conn.execute(
+                "SELECT status FROM mail_base WHERE sheet = ? AND email_key = ?",
+                (sheet, ekey),
+            ).fetchone()
+            if cur is None or is_real_sold_status(cur["status"]):
+                continue
+            conn.execute(
+                "UPDATE mail_base SET entry_hash = '', updated_at = ? WHERE sheet = ? AND email_key = ?",
+                (now, sheet, ekey),
+            )
 
 
 def mark_mail_base_synced(sheet: str, pid: str, links: list[tuple[str, str]]) -> None:
@@ -1258,7 +1317,7 @@ def admin_dashboard_summary(now: float | None = None) -> dict:
     users_total, users_active = user_counts()
     mb_rows = conn.execute("SELECT sheet, status FROM mail_base").fetchall()
     mb_main = sum(1 for r in mb_rows if r["sheet"] == "Почты")
-    mb_sold = sum(1 for r in mb_rows if r["sheet"] != "Почты" and is_sold_status(r["status"] or ""))
+    mb_sold = sum(1 for r in mb_rows if r["sheet"] != "Почты" and is_real_sold_status(r["status"] or ""))
     return {
         "today_paid": int(r24["cnt"] or 0),
         "today_rub": int(r24["rub"] or 0),
