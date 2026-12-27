@@ -10,7 +10,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
 
-from config import API_PORT, BOT_TOKEN, MAX_PENDING_PER_USER, WEBAPP_URL, WEBHOOK_SECRET
+import config
+from config import ADMIN_ID, API_PORT, BOT_TOKEN, MAX_PENDING_PER_USER, WEBAPP_URL, WEBHOOK_SECRET
 from shop.accounts import all_available_stocks, ensure_order_reserve, send_parts
 from shop.catalog import OutOfStock, build_order, read_catalog
 from shop.payments import (
@@ -33,8 +34,10 @@ from shop.storage import (
     count_user_pending_orders,
     get_order,
     get_user_marketing,
+    is_maintenance_blocked,
     list_user_orders,
     list_user_personal_promos,
+    maintenance_state,
     ref_percent,
     save_order,
     stars_enabled,
@@ -95,6 +98,7 @@ def own_order(body: dict, user: dict) -> dict | None:
 
 
 async def api_health(request: web.Request) -> web.Response:
+    maint = maintenance_state()
     return web.json_response({
         "ok": True,
         "payments": PLATEGA_ON or CRYPTO_ON or stars_enabled(),
@@ -103,6 +107,8 @@ async def api_health(request: web.Request) -> web.Response:
         "crypto": CRYPTO_ON,
         "webhooks": WEBHOOK_ON,
         "db": "sqlite",
+        "maintenance": maint["on"],
+        "maintenance_reason": maint["reason"] if maint["on"] else "",
     })
 
 
@@ -136,6 +142,9 @@ async def api_order(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    blocked, m_reason = is_maintenance_blocked(user["id"])
+    if blocked:
+        return json_error(m_reason, 503)
     if not check_rate_limit("order", user["id"], 5, 60):
         return json_error("Слишком много заказов подряд. Подождите минуту и попробуйте снова.", 429)
     if count_user_pending_orders(user["id"]) >= MAX_PENDING_PER_USER:
@@ -196,6 +205,9 @@ async def api_pay(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    blocked, m_reason = is_maintenance_blocked(user["id"])
+    if blocked:
+        return json_error(m_reason, 503)
     if not check_rate_limit("pay", user["id"], 8, 60):
         return json_error("Слишком много попыток оплаты. Подождите немного и попробуйте снова.", 429)
     pre, method = own_order(body, user), str(body.get("method", ""))
@@ -307,11 +319,15 @@ async def api_my(request: web.Request) -> web.Response:
         },
     }
     sup_label, sup_url = support_contact()
+    maint = maintenance_state()
+    admin_id = config.ADMIN_ID or ADMIN_ID
     return web.json_response({
         "orders": rows,
         "marketing": marketing,
         "support_url": sup_url,
         "support_label": sup_label,
+        "maintenance": {"on": maint["on"], "reason": maint["reason"] if maint["on"] else ""},
+        "is_admin": bool(admin_id and int(user["id"]) == int(admin_id)),
     })
 
 
