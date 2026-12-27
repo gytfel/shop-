@@ -29,11 +29,16 @@ from shop.payments import (
 )
 from shop.state import BACKGROUND, STATE, alert_admin, check_rate_limit, order_lock, plain
 from shop.storage import (
+    PAY_SIGN,
     count_user_pending_orders,
     get_order,
+    get_user_marketing,
     list_user_orders,
+    list_user_personal_promos,
+    ref_percent,
     save_order,
     stars_enabled,
+    sub_bonus_config,
     touch_user,
     update_order_status,
 )
@@ -114,7 +119,7 @@ async def api_promo(request: web.Request) -> web.Response:
     except (ValueError, KeyError, TypeError, OverflowError):
         return json_error("Не удалось прочитать корзину.")
     try:
-        code, discount, final_total, label = apply_promo(str(body.get("code", "")), subtotal)
+        code, discount, final_total, label = apply_promo(str(body.get("code", "")), subtotal, user_id=user["id"])
     except PromoError as e:
         return json_error(str(e), 400)
     return web.json_response({
@@ -142,7 +147,7 @@ async def api_order(request: web.Request) -> web.Response:
     try:
         text, subtotal, items = build_order(body, catalog)
         text, total, discount, stars, promo_code = apply_order_promo(
-            text, subtotal, items, str(body.get("promo", "")), catalog["currency"]
+            text, subtotal, items, str(body.get("promo", "")), catalog["currency"], user_id=user["id"]
         )
     except OutOfStock as e:
         return json_error(f"«{e}» закончился или осталось меньше, чем в корзине.")
@@ -271,7 +276,36 @@ async def api_my(request: web.Request) -> web.Response:
         if o["status"] == "pending":
             row["methods"] = [{"key": k, "label": label} for k, label in methods_for(o)]
         rows.append(row)
-    return web.json_response({"orders": rows})
+
+    mkt = get_user_marketing(user["id"])
+    bot_uname = STATE.get("username") or ""
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{user['id']}" if bot_uname else ""
+    sub_cfg = sub_bonus_config()
+    sub_label = f"-{sub_cfg['value']}%" if sub_cfg["kind"] == "pct" else f"-{sub_cfg['value']} {PAY_SIGN}"
+    personal_promos = [
+        {
+            "code": p["code"],
+            "label": f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}",
+            "source": p.get("source") or "",
+            "expires": int(p["expires"]) if p.get("expires") else 0,
+        }
+        for p in list_user_personal_promos(user["id"])
+    ]
+    marketing = {
+        "ref_link": ref_link,
+        "ref_pct": ref_percent(),
+        "referrals": mkt["referrals"],
+        "referral_buyers": mkt["referral_buyers"],
+        "promos": personal_promos,
+        "sub_bonus": {
+            "enabled": bool(sub_cfg["channel"]),
+            "claimed": bool(mkt["sub_promo"]),
+            "code": mkt["sub_promo"],
+            "label": sub_label,
+            "link": sub_cfg["link"],
+        },
+    }
+    return web.json_response({"orders": rows, "marketing": marketing})
 
 
 async def api_resend(request: web.Request) -> web.Response:
