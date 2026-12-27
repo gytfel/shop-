@@ -43,12 +43,13 @@ from shop.accounts import (
     stock_of,
 )
 from shop.catalog import delete_file, put_file, read_catalog, save_catalog
-from shop.payments import METHOD_LABELS, WEBHOOK_ON
-from shop.state import BACKGROUND, PENDING_IMPORTS, plain
+from shop.payments import CRYPTO_ON, METHOD_LABELS, PLATEGA_ON, WEBHOOK_ON
+from shop.state import BACKGROUND, PENDING_IMPORTS, STATE, plain
 from shop.storage import (
     PAY_SIGN,
     active_user_ids,
     add_delivery_file,
+    admin_dashboard_summary,
     clear_delivery_files,
     clear_product_keys,
     current_stars_rate,
@@ -113,55 +114,70 @@ class AddFile(StatesGroup):
     wait = State()
 
 
-@router.message(Command("admin"))
-async def admin_help(message: Message) -> None:
-    await message.answer(
-        "<b>Админ-панель</b>\n"
-        "/products — список товаров, id и остатки\n"
-        "/orders — последние заказы и оплаты\n"
-        "/order <code>номер</code> — подробности заказа\n"
-        "/stats — выручка и популярные товары\n"
-        "/accounts — аккаунты (логин/пароль) и загрузка таблиц .ods/.xlsx/.csv\n"
-        "/base — база почт и ИИ (выгрузить обновлённый .ods, привязать листы к товарам)\n"
-        "/template — скачать шаблон Excel (.xlsx) для аккаунтов\n"
-        "/delivery — что выдаётся после оплаты; <code>/delivery id текст</code> задаёт текст\n"
-        "/keys <code>id</code> — добавить ключи или строки <code>логин:пароль</code>\n"
-        "/file <code>id</code> — прикрепить общий файл к товару\n"
-        "/refund <code>номер</code> — отметить возврат\n"
-        "/promo — промокоды и скидки\n"
-        "/broadcast — рассылка пользователям бота\n"
-        "/backup — скачать резервную копию SQLite-базы и ключей\n"
-        "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
-        "/lowstock <code>число</code> — порог предупреждения о малом остатке (или <code>off</code>)\n"
-        "/remind <code>мин</code> — напоминание о неоплаченном заказе (или <code>off</code>)\n"
-        "/webhooks — адреса для мгновенного подтверждения оплаты\n"
-        "/add — добавить товар\n"
-        "/price <code>id цена</code> — изменить цену\n"
-        "/edit <code>id поле значение</code> — изменить товар (название, описание, подробно, категория, эмодзи, цена, звёзды)\n"
-        "/photo <code>id</code> — сменить или убрать фото товара\n"
-        "/delete <code>id</code> — удалить товар\n"
-        "/shopname <code>название</code> — название магазина\n"
-        "/banner — настроить верхний баннер витрины\n"
-        "/caticon <code>категория иконка</code> — иконка категории (эмодзи или фото)\n"
-        "/cancel — отменить текущее действие"
-    )
+ADMIN_COMMANDS_TEXT = (
+    "<b>Все команды админа</b>\n"
+    "/admin — кнопочное меню админ-панели\n"
+    "/products — список товаров, id и остатки\n"
+    "/orders — последние заказы и оплаты\n"
+    "/order <code>номер</code> — подробности заказа\n"
+    "/stats — выручка, воронка и топ товаров\n"
+    "/accounts — аккаунты (логин/пароль) и загрузка таблиц .ods/.xlsx/.csv\n"
+    "/base — база почт и ИИ (выгрузить обновлённый .ods, привязать листы к товарам)\n"
+    "/template — скачать шаблон Excel (.xlsx) для аккаунтов\n"
+    "/delivery — что выдаётся после оплаты; <code>/delivery id текст</code> задаёт текст\n"
+    "/keys <code>id</code> — добавить ключи или строки <code>логин:пароль</code>\n"
+    "/file <code>id</code> — прикрепить общий файл к товару\n"
+    "/refund <code>номер</code> — отметить возврат\n"
+    "/promo — промокоды и скидки\n"
+    "/broadcast — рассылка пользователям бота\n"
+    "/backup — скачать резервную копию SQLite-базы и ключей\n"
+    "/starsrate <code>курс</code> — курс ⭐ и вкл/выкл Stars\n"
+    "/lowstock <code>число</code> — порог предупреждения о малом остатке (или <code>off</code>)\n"
+    "/remind <code>мин</code> — напоминание о неоплаченном заказе (или <code>off</code>)\n"
+    "/webhooks — адреса для мгновенного подтверждения оплаты\n"
+    "/add — добавить товар\n"
+    "/price <code>id цена</code> — изменить цену\n"
+    "/edit <code>id поле значение</code> — изменить товар (название, описание, подробно, категория, эмодзи, цена, звёзды)\n"
+    "/photo <code>id</code> — сменить или убрать фото товара\n"
+    "/delete <code>id</code> — удалить товар\n"
+    "/shopname <code>название</code> — название магазина\n"
+    "/banner — настроить верхний баннер витрины\n"
+    "/caticon <code>категория иконка</code> — иконка категории (эмодзи или фото)\n"
+    "/cancel — отменить текущее действие"
+)
 
 
-@router.message(Command("products"))
-async def list_products(message: Message) -> None:
-    catalog, _ = await read_catalog()
+def _fmt_uptime(secs: float) -> str:
+    total = max(0, int(secs))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days:
+        return f"{days} д {hours} ч"
+    if hours:
+        return f"{hours} ч {mins} м"
+    return f"{mins} м"
+
+
+def _fmt_size(nbytes: int) -> str:
+    if nbytes < 1024:
+        return f"{nbytes} Б"
+    if nbytes < 1024 * 1024:
+        return f"{round(nbytes / 1024)} КБ"
+    return f"{nbytes / (1024 * 1024):.1f} МБ"
+
+
+def _render_products_text(catalog: dict) -> str:
     lines = []
-    for p in catalog["products"]:
+    for p in catalog.get("products", []):
         st = stock_of(p["id"])
         st_lbl = " · ∞" if st is None else (f" · 📦 {st} шт." if st > 0 else " · ❌ 0 шт.")
         lines.append(f"<code>{p['id']}</code> · {html.escape(p['name'])} · {p['price']} {catalog['currency']}{st_lbl}")
-    await message.answer("\n".join(lines) or "Товаров нет. Добавьте: /add")
+    return ("\n".join(lines) or "Товаров нет. Добавьте: /add")[:3900]
 
 
-@router.message(Command("orders"))
-async def list_orders(message: Message) -> None:
+def _render_orders_text(recent: list[dict]) -> str:
     icons = {"paid": "✅", "pending": "⏳", "expired": "❌", "cancelled": "🚫", "refunded": "↩️"}
-    recent = list_recent_orders(10)
     lines = []
     for o in recent:
         amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
@@ -173,7 +189,362 @@ async def list_orders(message: Message) -> None:
             f"{icons.get(o['status'], '•')} <code>{o['id']}</code> · {amt}{who_part}{items_part} · "
             f"{time.strftime('%d.%m %H:%M', time.localtime(o['created']))}"
         )
-    await message.answer(("\n".join(lines) + "\n\nПодробности заказа: <code>/order номер</code>") if lines else "Заказов с оплатой пока нет.")
+    return ("\n".join(lines) + "\n\nПодробности заказа: <code>/order номер</code>") if lines else "Заказов с оплатой пока нет."
+
+
+def _render_order_details_text(o: dict) -> str:
+    names = {"paid": "✅ оплачен", "pending": "⏳ ждёт оплаты", "expired": "❌ закрыт", "cancelled": "🚫 отменён", "refunded": "↩️ возврат"}
+    via = METHOD_LABELS.get(o.get("paid_via", ""), o.get("paid_via", ""))
+    via_str = f" ({via})" if via else ""
+    amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
+    dt = time.strftime("%d.%m.%Y %H:%M", time.localtime(o.get("paid_at", o["created"])))
+    dlv = len(o.get("delivered") or [])
+    return (
+        f"🧾 <b>Заказ №{o['id']}</b> — {names.get(o['status'], o['status'])}{via_str}\n"
+        f"Сумма: <b>{amt}</b> · {dt}\n"
+        f"Покупатель: {o.get('who', '—')}\n\n"
+        f"{o.get('text', '')}\n\n"
+        f"Выдача: {'отправлено (' + str(dlv) + ' сообщ.)' if dlv else 'нет / вручную'}"
+    )
+
+
+def _render_promos_text() -> str:
+    lines = []
+    now = time.time()
+    for p in list_promos():
+        code = p["code"]
+        lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
+        lim = f"{p.get('used', 0)}/{p['limit']}" if p.get("limit") else f"{p.get('used', 0)}/∞"
+        exp = f" · до {time.strftime('%d.%m', time.localtime(p['expires']))}" if p.get("expires") else ""
+        dead = " (истёк)" if p.get("expires") and now >= p["expires"] else ""
+        lines.append(f"<code>{html.escape(code)}</code> · {lbl} · исп: {lim}{exp}{dead}")
+    return (
+        ("🎟 <b>Промокоды</b>\n\n" + "\n".join(lines) if lines else "Промокодов пока нет.")
+        + "\n\nСоздать: <code>/promo SALE10 10% [лимит [дней]]</code>\n"
+        "Скидка в ₽: <code>/promo GIFT 300 [лимит [дней]]</code>\n"
+        "Удалить: <code>/promo del SALE10</code>"
+    )
+
+
+def _render_accounts_text(catalog: dict) -> str:
+    known = {p["id"]: p for p in catalog.get("products", [])}
+    summary = list_delivery_summary()
+    lines = []
+    for pid, product in known.items():
+        cfg = summary.get(pid, {})
+        st = "не настроен (ручная выдача)" if cfg.get("stock") is None else f"в наличии: <b>{cfg['stock']}</b> · выдано: {cfg.get('issued', 0)}"
+        lines.append(f"<code>{pid}</code> · {html.escape(product['name'])} — {st}")
+    return (
+        "👤 <b>Аккаунты и загрузка таблиц</b>\n\n"
+        + ("\n".join(lines) if lines else "Товаров пока нет. Добавьте первый товар через /add.")
+        + "\n\n<b>Как пополнять:</b>\n"
+        "1. Скиньте файл <code>.ods</code>, <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> прямо в чат (или после <code>/accounts id</code>).\n"
+        "2. В строке можно передавать <code>логин:пароль</code>, либо колонки таблицы.\n\n"
+        "Команды:\n"
+        "• /base — база почт и выгрузка обновлённого <code>.ods</code> с проданными\n"
+        "• /template — скачать готовый Excel-шаблон <code>.xlsx</code>\n"
+        "• <code>/accounts id</code> — загрузить аккаунты в товар\n"
+        "• <code>/accounts id list</code> — посмотреть очередь на выдачу\n"
+        "• <code>/accounts id export</code> — выгрузить остаток в Excel\n"
+        "• <code>/accounts id clear</code> — обнулить остаток\n"
+        "• <code>/accounts id reset</code> — сбросить историю дублей (для тестов)"
+    )[:3950]
+
+
+def _render_settings_text() -> str:
+    dash = admin_dashboard_summary()
+    gateways = [
+        name for name, on in (("Platega", PLATEGA_ON), ("CryptoBot", CRYPTO_ON), ("Stars", stars_enabled())) if on
+    ]
+    st_stars = f"включены (1 ⭐ = {current_stars_rate():g} {PAY_SIGN})" if stars_enabled() else "выключены"
+    ls = low_stock_threshold()
+    rm = remind_after_minutes()
+    uptime = _fmt_uptime(time.time() - float(STATE.get("started_at") or time.time()))
+    ram_s = f" · RAM: {dash['ram_mb']} МБ" if dash.get("ram_mb") is not None else ""
+    return (
+        "⚙️ <b>Настройки и состояние бота</b>\n\n"
+        f"💳 Оплата: {', '.join(gateways) or 'не настроена (ручной режим)'}\n"
+        f"🔔 Вебхуки: {'включены' if WEBHOOK_ON else 'выкл (опрос раз в 20 с)'}\n"
+        f"⭐ Telegram Stars: {st_stars}\n"
+        f"⚠️ Малый остаток: {f'≤ {ls} шт.' if ls > 0 else 'выкл'}\n"
+        f"⏰ Напоминание о неоплате: {f'через {rm} мин.' if rm > 0 else 'выкл'}\n\n"
+        f"🖥 Аптайм: {uptime} · База: {_fmt_size(dash['db_bytes'])}{ram_s}\n\n"
+        "Команды: <code>/starsrate</code> · <code>/lowstock</code> · <code>/remind</code> · <code>/webhooks</code>"
+    )
+
+
+def _admin_home_view(catalog: dict) -> tuple[str, InlineKeyboardMarkup]:
+    dash = admin_dashboard_summary()
+    sums = [
+        s for s in (
+            f"{dash['today_rub']} {PAY_SIGN}" if dash["today_rub"] or not dash["today_stars"] else "",
+            f"{dash['today_stars']} ⭐" if dash["today_stars"] else "",
+        )
+        if s
+    ]
+    gateways = [
+        name for name, on in (("Platega", PLATEGA_ON), ("CryptoBot", CRYPTO_ON), ("Stars", stars_enabled())) if on
+    ]
+    base_part = (
+        f" · 🗂 База почт: {dash['mail_base_main']} (продано {dash['mail_base_sold']})"
+        if dash["mail_base_total"] > 0 else ""
+    )
+    text = (
+        f"🛠 <b>Админ-панель — {html.escape(catalog.get('shop_name', 'Магазин'))}</b>\n\n"
+        f"💰 За 24 ч: <b>{dash['today_paid']}</b> зак. · {' + '.join(sums)}\n"
+        f"⏳ Ждут оплаты: <b>{dash['pending']}</b> · 👥 Людей: {dash['users_total']}\n"
+        f"📦 Товаров: {len(catalog.get('products', []))}{base_part}\n"
+        f"💳 Оплата: {', '.join(gateways) or 'ручная'}" + (" · вебхуки ✅" if WEBHOOK_ON else "")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
+            InlineKeyboardButton(text="🧾 Заказы", callback_data="adm:orders"),
+        ],
+        [
+            InlineKeyboardButton(text="📦 Товары", callback_data="adm:products"),
+            InlineKeyboardButton(text="📁 База .ods", callback_data="adm:base"),
+        ],
+        [
+            InlineKeyboardButton(text="👤 Аккаунты", callback_data="adm:accounts"),
+            InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm:promos"),
+        ],
+        [
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="adm:settings"),
+            InlineKeyboardButton(text="🗄 Бэкап", callback_data="adm:backup"),
+        ],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:home"),
+            InlineKeyboardButton(text="📖 Все команды", callback_data="adm:help"),
+        ],
+    ])
+    return text, kb
+
+
+async def _safe_edit_admin(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+@router.message(Command("admin"))
+async def admin_help(message: Message) -> None:
+    catalog, _ = await read_catalog()
+    text, kb = _admin_home_view(catalog)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:"))
+async def admin_panel_callback(call: CallbackQuery, bot: Bot) -> None:
+    parts = call.data.split(":", 2)
+    action = parts[1] if len(parts) > 1 else "home"
+
+    if action == "backup":
+        await call.answer("Собираю резервную копию…")
+        try:
+            ok = await send_backup(bot, call.from_user.id, "🗄 Резервная копия SQLite-базы, ключей и настроек")
+            if not ok:
+                await bot.send_message(call.from_user.id, "Файлов базы пока нет.")
+        except Exception as e:
+            await bot.send_message(call.from_user.id, f"Не удалось собрать бэкап: {html.escape(str(e))}")
+        return
+
+    if action == "base_dl":
+        if not mail_base_count():
+            await call.answer("База почт пока пуста.", show_alert=True)
+            return
+        await call.answer("Отправляю .ods…")
+        await _send_mail_base_ods(
+            bot,
+            call.from_user.id,
+            "📊 Актуальная база (crowmail_pochty_sorted.ods) — проданные строки отмечены статусом, датой и покупателем.",
+        )
+        return
+
+    if action == "template":
+        await call.answer("Отправляю шаблон…")
+        catalog, _ = await read_catalog()
+        raw = build_template_xlsx(catalog)
+        await bot.send_document(
+            call.from_user.id,
+            BufferedInputFile(raw, filename="shablon-akkauntov.xlsx"),
+            caption="📋 Шаблон таблицы аккаунтов (.xlsx).",
+        )
+        return
+
+    if action == "home":
+        catalog, _ = await read_catalog()
+        text, kb = _admin_home_view(catalog)
+        await call.answer()
+        await _safe_edit_admin(call, text, kb)
+        return
+
+    if action == "stats":
+        total_u, active_u = user_counts()
+        text = stats_text() + f"\n👥 Пользователей в базе: {total_u} (подписаны: {active_u})"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:stats"),
+            InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+        ]])
+        await call.answer()
+        await _safe_edit_admin(call, text, kb)
+        return
+
+    if action == "orders":
+        recent = list_recent_orders(10)
+        text = "🧾 <b>Последние заказы</b>\n\n" + _render_orders_text(recent)
+        rows = []
+        if recent:
+            rows.append([
+                InlineKeyboardButton(text=f"№{o['id']}", callback_data=f"adm:order:{o['id']}")
+                for o in recent[:5]
+            ])
+        rows.append([
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:orders"),
+            InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+        ])
+        await call.answer()
+        await _safe_edit_admin(call, text, InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+
+    if action == "order" and len(parts) == 3:
+        o = get_order(parts[2])
+        if not o:
+            await call.answer("Заказ не найден.", show_alert=True)
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="← Заказы", callback_data="adm:orders"),
+            InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+        ]])
+        await call.answer()
+        await _safe_edit_admin(call, _render_order_details_text(o), kb)
+        return
+
+    if action == "products":
+        catalog, _ = await read_catalog()
+        text = "📦 <b>Товары и остатки</b>\n\n" + _render_products_text(catalog) + "\n\nДобавить: /add · Изменить цену: <code>/price id цена</code>"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:products"),
+            InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+        ]])
+        await call.answer()
+        await _safe_edit_admin(call, text, kb)
+        return
+
+    if action == "base":
+        catalog, _ = await read_catalog()
+        if not mail_base_count():
+            text = (
+                "📁 <b>База почт и ИИ-аккаунтов</b>\n\n"
+                "База пока пуста. Скиньте файл <code>crowmail_pochty_sorted.ods</code> или любой простой список почт "
+                "(<code>.ods</code>, <code>.xlsx</code>, <code>.csv</code>, <code>.txt</code>) прямо в чат."
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="adm:home")]])
+        else:
+            summary = _mail_base_summary_lines(catalog)
+            text = (
+                "📁 <b>База почт и ИИ-аккаунтов</b>\n\n"
+                + "\n".join(summary)
+                + "\n\nПривязать лист: <code>/base map Claude id</code>"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="📥 Скачать .ods", callback_data="adm:base_dl"),
+                    InlineKeyboardButton(text="🔄 Синхронизировать", callback_data="adm:base_sync"),
+                ],
+                [InlineKeyboardButton(text="← Меню", callback_data="adm:home")],
+            ])
+        await call.answer()
+        await _safe_edit_admin(call, text, kb)
+        return
+
+    if action == "base_sync":
+        if not mail_base_count():
+            await call.answer("База почт пока пуста.", show_alert=True)
+            return
+        catalog, _ = await read_catalog()
+        by_id = {p["id"]: p for p in catalog.get("products", [])}
+        smap = get_sheet_map()
+        out = []
+        for svc in MAIL_BASE_SERVICES:
+            pid = resolve_sheet_product(svc, catalog, smap)
+            if not pid or pid not in by_id:
+                out.append(f"• <b>{svc}</b>: не привязан (<code>/base map {svc} id</code>)")
+                continue
+            ready, added, dupes = _sync_mail_base_sheet(svc, pid)
+            dup_s = f", дублей/выдано: {dupes}" if dupes else ""
+            out.append(f"• <b>{svc}</b> → {html.escape(by_id[pid]['name'])}: готово {ready} (+{added}{dup_s})")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📥 Скачать .ods", callback_data="adm:base_dl"),
+                InlineKeyboardButton(text="← База", callback_data="adm:base"),
+            ],
+            [InlineKeyboardButton(text="← Меню", callback_data="adm:home")],
+        ])
+        await call.answer("Синхронизировано")
+        await _safe_edit_admin(call, "🔄 <b>Синхронизация базы со складом</b>\n\n" + "\n".join(out), kb)
+        return
+
+    if action == "accounts":
+        catalog, _ = await read_catalog()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📋 Скачать шаблон .xlsx", callback_data="adm:template")],
+            [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:accounts"),
+                InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+            ],
+        ])
+        await call.answer()
+        await _safe_edit_admin(call, _render_accounts_text(catalog), kb)
+        return
+
+    if action == "promos":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:promos"),
+            InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+        ]])
+        await call.answer()
+        await _safe_edit_admin(call, _render_promos_text(), kb)
+        return
+
+    if action in ("settings", "toggle_stars"):
+        if action == "toggle_stars":
+            new_state = not stars_enabled()
+            set_setting("stars_on", new_state)
+            await call.answer("⭐ Stars включены" if new_state else "Stars выключены")
+        else:
+            await call.answer()
+        stars_btn = "⭐ Выкл Stars" if stars_enabled() else "⭐ Вкл Stars"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=stars_btn, callback_data="adm:toggle_stars")],
+            [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:settings"),
+                InlineKeyboardButton(text="← Меню", callback_data="adm:home"),
+            ],
+        ])
+        await _safe_edit_admin(call, _render_settings_text(), kb)
+        return
+
+    if action == "help":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="adm:home")]])
+        await call.answer()
+        await _safe_edit_admin(call, ADMIN_COMMANDS_TEXT, kb)
+        return
+
+    await call.answer()
+
+
+@router.message(Command("products"))
+async def list_products(message: Message) -> None:
+    catalog, _ = await read_catalog()
+    await message.answer(_render_products_text(catalog))
+
+
+@router.message(Command("orders"))
+async def list_orders(message: Message) -> None:
+    await message.answer(_render_orders_text(list_recent_orders(10)))
 
 
 @router.message(Command("order"))
@@ -183,19 +554,7 @@ async def order_details(message: Message, command: CommandObject) -> None:
     if not o:
         await message.answer("Формат: <code>/order номер</code>. Список заказов: /orders")
         return
-    names = {"paid": "✅ оплачен", "pending": "⏳ ждёт оплаты", "expired": "❌ закрыт", "cancelled": "🚫 отменён", "refunded": "↩️ возврат"}
-    via = METHOD_LABELS.get(o.get("paid_via", ""), o.get("paid_via", ""))
-    via_str = f" ({via})" if via else ""
-    amt = f"{o.get('stars', 0)} ⭐" if o.get("paid_via") == "stars" else f"{o['total']} {PAY_SIGN}"
-    dt = time.strftime("%d.%m.%Y %H:%M", time.localtime(o.get("paid_at", o["created"])))
-    dlv = len(o.get("delivered") or [])
-    await message.answer(
-        f"🧾 <b>Заказ №{o['id']}</b> — {names.get(o['status'], o['status'])}{via_str}\n"
-        f"Сумма: <b>{amt}</b> · {dt}\n"
-        f"Покупатель: {o.get('who', '—')}\n\n"
-        f"{o.get('text', '')}\n\n"
-        f"Выдача: {'отправлено (' + str(dlv) + ' сообщ.)' if dlv else 'нет / вручную'}"
-    )
+    await message.answer(_render_order_details_text(o))
 
 
 @router.message(Command("starsrate"))
@@ -320,21 +679,7 @@ async def cmd_backup(message: Message, bot: Bot) -> None:
 async def cmd_promo(message: Message, command: CommandObject) -> None:
     parts = (command.args or "").split()
     if not parts:
-        lines = []
-        now = time.time()
-        for p in list_promos():
-            code = p["code"]
-            lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
-            lim = f"{p.get('used', 0)}/{p['limit']}" if p.get("limit") else f"{p.get('used', 0)}/∞"
-            exp = f" · до {time.strftime('%d.%m', time.localtime(p['expires']))}" if p.get("expires") else ""
-            dead = " (истёк)" if p.get("expires") and now >= p["expires"] else ""
-            lines.append(f"<code>{html.escape(code)}</code> · {lbl} · исп: {lim}{exp}{dead}")
-        await message.answer(
-            ("🎟 <b>Промокоды</b>\n\n" + "\n".join(lines) if lines else "Промокодов пока нет.")
-            + "\n\nСоздать: <code>/promo SALE10 10% [лимит [дней]]</code>\n"
-            "Скидка в ₽: <code>/promo GIFT 300 [лимит [дней]]</code>\n"
-            "Удалить: <code>/promo del SALE10</code>"
-        )
+        await message.answer(_render_promos_text())
         return
     if parts[0].lower() in ("del", "delete", "-") and len(parts) >= 2:
         code = parts[1].upper()
@@ -943,27 +1288,7 @@ async def cmd_accounts(message: Message, command: CommandObject, state: FSMConte
         return
 
     if not parts:
-        summary = list_delivery_summary()
-        lines = []
-        for pid, product in known.items():
-            cfg = summary.get(pid, {})
-            st = "не настроен (ручная выдача)" if cfg.get("stock") is None else f"в наличии: <b>{cfg['stock']}</b> · выдано: {cfg.get('issued', 0)}"
-            lines.append(f"<code>{pid}</code> · {html.escape(product['name'])} — {st}")
-        await message.answer(
-            "👤 <b>Аккаунты и загрузка таблиц</b>\n\n"
-            + ("\n".join(lines) if lines else "Товаров пока нет. Добавьте первый товар через /add.")
-            + "\n\n<b>Как пополнять:</b>\n"
-            "1. Скиньте файл <code>.ods</code>, <code>.xlsx</code>, <code>.csv</code> или <code>.txt</code> прямо в чат (или после <code>/accounts id</code>).\n"
-            "2. В строке можно передавать <code>логин:пароль</code>, либо колонки таблицы.\n\n"
-            "Команды:\n"
-            "• /base — база почт и выгрузка обновлённого <code>.ods</code> с проданными\n"
-            "• /template — скачать готовый Excel-шаблон <code>.xlsx</code>\n"
-            "• <code>/accounts id</code> — загрузить аккаунты в товар\n"
-            "• <code>/accounts id list</code> — посмотреть очередь на выдачу\n"
-            "• <code>/accounts id export</code> — выгрузить остаток в Excel\n"
-            "• <code>/accounts id clear</code> — обнулить остаток\n"
-            "• <code>/accounts id reset</code> — сбросить историю дублей (для тестов)"
-        )
+        await message.answer(_render_accounts_text(catalog))
         return
 
     pid = parts[0]
