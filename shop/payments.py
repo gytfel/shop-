@@ -31,12 +31,16 @@ from shop.storage import (
     current_stars_rate,
     get_order,
     get_promo,
+    grant_referral_promo_for_order,
+    list_orders_needing_review,
     list_pending_orders,
     low_stock_threshold,
     mark_order_reminded,
+    mark_order_review_asked,
     order_exists,
     promo_reserved,
     remind_after_minutes,
+    review_delay_minutes,
     save_order,
     stars_enabled,
     update_order_status,
@@ -72,13 +76,21 @@ METHODS = parse_methods(PLATEGA_METHODS) if PLATEGA_ON else []
 METHOD_LABELS = {"crypto": "CryptoBot", "stars": "Telegram Stars", **{f"pl{code}": label for code, label in METHODS}}
 
 
-def apply_promo(raw_code: str, subtotal: int, now: float | None = None) -> tuple[str, int, int, str]:
+def apply_promo(
+    raw_code: str,
+    subtotal: int,
+    now: float | None = None,
+    user_id: int | None = None,
+) -> tuple[str, int, int, str]:
     """Проверяет промокод и возвращает (code, discount, final_total, label)."""
     now = now or time.time()
     code = raw_code.strip().upper()
     promo = get_promo(code)
     if not promo:
         raise PromoError("Промокод не найден.")
+    owner_id = int(promo.get("owner_id") or 0)
+    if owner_id and (user_id is None or int(user_id) != owner_id):
+        raise PromoError("Этот промокод персональный и выдан другому пользователю.")
     if promo.get("expires") and now >= promo["expires"]:
         raise PromoError("Срок действия промокода истёк.")
     limit = int(promo.get("limit", 0))
@@ -108,12 +120,19 @@ def stars_total(items: list, final_total: int | None = None, subtotal: int | Non
     return fixed
 
 
-def apply_order_promo(text: str, subtotal: int, items: list, raw_promo: str, currency: str) -> tuple[str, int, int, int, str]:
+def apply_order_promo(
+    text: str,
+    subtotal: int,
+    items: list,
+    raw_promo: str,
+    currency: str,
+    user_id: int | None = None,
+) -> tuple[str, int, int, int, str]:
     """Применяет промокод к заказу и пересчитывает итог, Stars и текст."""
     raw_promo = (raw_promo or "").strip()
     if not raw_promo:
         return text, subtotal, 0, stars_total(items), ""
-    code, discount, final_total, label = apply_promo(raw_code=raw_promo, subtotal=subtotal)
+    code, discount, final_total, label = apply_promo(raw_code=raw_promo, subtotal=subtotal, user_id=user_id)
     stars = stars_total(items, final_total=final_total, subtotal=subtotal)
     if discount > 0:
         body = text.rsplit("\n\n<b>Итого:", 1)[0]
@@ -330,6 +349,23 @@ async def mark_paid(bot: Bot, order: dict, method: str) -> None:
         logging.exception("Не удалось уведомить покупателя об оплате заказа %s", order["id"])
     await send_parts(bot, order["user_id"], parts)
 
+    try:
+        reward = grant_referral_promo_for_order(order["id"])
+    except Exception:
+        logging.exception("Не удалось начислить реферальный промокод за заказ %s", order["id"])
+        reward = None
+    if reward:
+        try:
+            await bot.send_message(
+                reward["referrer_id"],
+                "🎁 <b>Бонус по реферальной ссылке!</b>\n\n"
+                f"Приглашённый вами друг оплатил заказ. Вам начислен персональный промокод ({reward['pct']}% от суммы заказа):\n\n"
+                f"🎟 <code>{html.escape(reward['code'])}</code> — скидка <b>−{reward['value']} {PAY_SIGN}</b>\n\n"
+                "Код одноразовый, действует 60 дней и работает только у вас — введите его в корзине магазина.",
+            )
+        except Exception:
+            logging.debug("Не удалось уведомить реферера %s о промокоде %s", reward["referrer_id"], reward["code"])
+
 
 def stars_prices(order: dict) -> list[LabeledPrice]:
     return [LabeledPrice(label=f"Заказ №{order['id']}", amount=order["stars"])]
@@ -461,6 +497,34 @@ async def check_now() -> None:
         STATE["hook_busy"] = False
 
 
+async def check_review_prompts(bot: Bot) -> int:
+    """Через заданную паузу после оплаты мягко просит покупателя оценить заказ (1–5 звёзд)."""
+    delay_min = review_delay_minutes()
+    if delay_min <= 0:
+        return 0
+    sent = 0
+    for o in list_orders_needing_review(delay_min * 60):
+        oid = o["id"]
+        mark_order_review_asked(oid)
+        items_str = ", ".join(f"{html.escape(i['name'])} × {i['qty']}" for i in o.get("items", [])) or f"заказ №{oid}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"{r}⭐", callback_data=f"rev:rate:{oid}:{r}") for r in range(1, 6)],
+            [InlineKeyboardButton(text="Пропустить", callback_data=f"rev:skip:{oid}")],
+        ])
+        try:
+            await bot.send_message(
+                o["user_id"],
+                f"💬 <b>Как прошла покупка по заказу №{oid}?</b>\n"
+                f"Товар: {items_str}\n\n"
+                "Поставьте оценку — это займёт пару секунд и поможет другим покупателям:",
+                reply_markup=kb,
+            )
+            sent += 1
+        except Exception:
+            logging.debug("Не удалось отправить запрос отзыва по заказу %s пользователю %s", oid, o["user_id"])
+    return sent
+
+
 async def payment_watcher(bot: Bot) -> None:
     """Запасная проверка: вебхуки могут не дойти. С вебхуками хватает раза в минуту."""
     while True:
@@ -469,6 +533,10 @@ async def payment_watcher(bot: Bot) -> None:
             await check_pending(bot)
         except Exception:
             logging.exception("Ошибка проверки оплат")
+        try:
+            await check_review_prompts(bot)
+        except Exception:
+            logging.exception("Ошибка отправки запросов на отзывы")
 
 
 def new_order_id() -> str:
