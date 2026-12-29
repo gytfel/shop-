@@ -45,6 +45,7 @@ from shop.storage import (
     support_contact,
     touch_user,
     update_order_status,
+    verify_sub_bonus_claim,
 )
 
 ORIGIN = "{0.scheme}://{0.netloc}".format(urlsplit(WEBAPP_URL))
@@ -331,6 +332,29 @@ async def api_my(request: web.Request) -> web.Response:
     })
 
 
+async def api_bonus_claim(request: web.Request) -> web.Response:
+    """Проверка подписки на канал и выдача бонусного SUB-промокода прямо внутри мини-аппа."""
+    user, _ = await api_user(request)
+    if not user:
+        return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("sub_check", user["id"], 6, 60):
+        return json_error("Слишком много проверок. Подождите минуту.", 429)
+    bot = STATE.get("bot")
+    if not bot:
+        return json_error("Бот сейчас перезапускается. Попробуйте через пару секунд.", 503)
+    status, msg, data = await verify_sub_bonus_claim(bot, user["id"])
+    if status in ("ok", "already"):
+        return web.json_response({
+            "ok": True,
+            "code": data["code"],
+            "label": data["label"],
+            "already": status == "already",
+            "message": msg,
+        })
+    http_status = 502 if status == "error" else 400
+    return json_error(msg, http_status)
+
+
 async def api_resend(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
@@ -342,7 +366,7 @@ async def api_resend(request: web.Request) -> web.Response:
         not check_rate_limit("resend_ord", (user["id"], order["id"]), 1, 20)
         or not check_rate_limit("resend_usr", user["id"], 4, 60)
     ):
-        return json_error("Подождите 20 секунд перед повторной отправкой выдачи.", 429)
+        return json_error("Подождите 20 секунд перед повторной отправной выдачи.", 429)
     await send_parts(STATE["bot"], user["id"], order["delivered"])
     return web.json_response({"ok": True})
 
@@ -380,6 +404,7 @@ async def start_api() -> web.AppRunner | None:
         web.get("/api/stock", api_stock),
         web.post("/api/hook/{secret}/{kind}", api_hook),
         web.post("/api/my", api_my),
+        web.post("/api/bonus/claim", api_bonus_claim),
         web.post("/api/resend", api_resend),
     ])
     runner = web.AppRunner(app)
