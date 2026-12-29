@@ -366,7 +366,7 @@ async def api_resend(request: web.Request) -> web.Response:
         not check_rate_limit("resend_ord", (user["id"], order["id"]), 1, 20)
         or not check_rate_limit("resend_usr", user["id"], 4, 60)
     ):
-        return json_error("Подождите 20 секунд перед повторной отправной выдачи.", 429)
+        return json_error("Подождите 20 секунд перед повторной отправкой выдачи.", 429)
     await send_parts(STATE["bot"], user["id"], order["delivered"])
     return web.json_response({"ok": True})
 
