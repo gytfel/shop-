@@ -80,15 +80,19 @@ def index_version() -> str:
         return ""
 
 
-def webapp_menu_url() -> str:
-    """Добавляет версию index.html к ссылке Mini App, чтобы Telegram сбрасывал кэш WebView."""
+def webapp_menu_url(tab: str | None = None) -> str:
+    """Добавляет версию index.html (и опционально стартовую вкладку) к ссылке Mini App для сброса кэша WebView."""
     ver = index_version()
-    if not ver:
+    if not ver and not tab:
         return WEBAPP_URL
     u = urlsplit(WEBAPP_URL)
     path = u.path if (u.path.endswith("/") or u.path.endswith(".html")) else (u.path + "/")
-    q = f"{u.query}&v={ver}" if u.query else f"v={ver}"
-    return u._replace(path=path, query=q).geturl()
+    params = [p for p in (u.query or "").split("&") if p]
+    if tab:
+        params.append(f"tab={tab}")
+    if ver:
+        params.append(f"v={ver}")
+    return u._replace(path=path, query="&".join(params)).geturl()
 
 
 async def sync_menu_button(bot, force: bool = False) -> bool:
