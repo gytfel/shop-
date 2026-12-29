@@ -769,6 +769,45 @@ def claim_sub_bonus_promo(user_id: int, kind: str, value: int, now: float | None
     return code, True
 
 
+async def verify_sub_bonus_claim(bot: Bot, user_id: int) -> tuple[str, str, dict]:
+    """Проверяет подписку на канал и выдаёт 1-разовый SUB-промокод (единая логика для бота и Mini App)."""
+    cfg = sub_bonus_config()
+    if not cfg["channel"]:
+        return "disabled", "Акция сейчас отключена.", {}
+    mkt = get_user_marketing(user_id)
+    if mkt["sub_promo"]:
+        existing = mkt["sub_promo"]
+        p = get_promo(existing)
+        if p:
+            lbl = f"-{p['value']}%" if p["kind"] == "pct" else f"-{p['value']} {PAY_SIGN}"
+        else:
+            lbl = f"-{cfg['value']}%" if cfg["kind"] == "pct" else f"-{cfg['value']} {PAY_SIGN}"
+        return "already", "Вы уже получали этот промокод.", {"code": existing, "label": lbl, "created": False}
+    try:
+        member = await bot.get_chat_member(cfg["channel"], int(user_id))
+    except Exception as e:
+        logging.warning("Не удалось проверить подписку на %s для %s: %s", cfg["channel"], user_id, e)
+        await alert_admin(
+            "sub_check",
+            f"Не удалось проверить подписку на канал {cfg['channel']} (проверьте, что бот добавлен в админы канала): {e}",
+        )
+        return "error", "Не удалось проверить подписку. Попробуйте чуть позже.", {}
+    raw_status = getattr(member, "status", "")
+    status = str(getattr(raw_status, "value", raw_status)).lower()
+    is_member = status in ("member", "administrator", "creator") or (
+        status == "restricted" and bool(getattr(member, "is_member", False))
+    )
+    if not is_member:
+        return "not_member", "Похоже, вы ещё не подписаны на канал. Подпишитесь и нажмите снова.", {}
+    code, created = claim_sub_bonus_promo(user_id, cfg["kind"], cfg["value"])
+    lbl = f"-{cfg['value']}%" if cfg["kind"] == "pct" else f"-{cfg['value']} {PAY_SIGN}"
+    return ("ok" if created else "already"), ("🎉 Промокод выдан!" if created else "Вы уже получали этот промокод."), {
+        "code": code,
+        "label": lbl,
+        "created": created,
+    }
+
+
 # ---------- промокоды ----------
 
 def _row_to_promo(row: sqlite3.Row) -> dict:
