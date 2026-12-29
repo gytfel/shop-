@@ -348,6 +348,8 @@
   }
   .order .ttl { font-weight: 700; }
   .order .meta { color: var(--hint); font-size: 13px; margin-top: 2px; }
+  .order .meta.bad { color: var(--bad); margin-top: 8px; }
+  .order .meta.ok { color: var(--ok); margin-top: 8px; }
   .order code {
     display: block; margin-top: 10px; padding: 11px 12px; border-radius: 12px;
     background: rgba(4,7,14,.85); border: 1px solid rgba(148,179,224,.12);
@@ -550,9 +552,21 @@ const cart = (() => {                 // id товара -> количество
 })();
 let catalog = null, category = "Все", query = "", opened = null, tab = "shop", feat = 0;
 let cabTab = "buys", subtab = "access", mine = null, cabMarketing = null;
+let cabLoading = false, cabError = "", cabReqId = 0, subBonusMsg = "", subBonusOk = false;
 let cabSupportUrl = null, cabSupportLabel = "@gytfelsupport";
 let maintState = { on: false, reason: "" }, isAdminUser = false;
 let viaMenu = true, payTimer = null, payOrder = null, appliedPromo = null;
+const startRoute = (() => {
+  try {
+    const qTab = new URLSearchParams(location.search).get("tab") || "";
+    const sp = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || "";
+    const raw = (qTab || sp).toLowerCase();
+    if (raw === "bonus" || raw === "bonuses" || raw === "ref") return ["cabinet", "bonus"];
+    if (raw === "support") return ["cabinet", "support"];
+    if (raw === "my" || raw === "orders" || raw === "cabinet") return ["cabinet", "buys"];
+  } catch (e) {}
+  return null;
+})();
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -1059,9 +1073,8 @@ function openBot(payload) {
   if (tg) tg.openTelegramLink(url); else window.open(url);
 }
 
-function openSupport() {
-  const url = cabSupportUrl !== null ? cabSupportUrl : (catalog.support_url || "https://t.me/gytfelsupport");
-  if (!url) { openBot("support"); return; }
+function openExternal(url) {
+  if (!url) return;
   if (tg) {
     if (/^(https?:\/\/t\.me\/|tg:\/\/)/i.test(url)) tg.openTelegramLink(url);
     else tg.openLink(url);
@@ -1070,16 +1083,26 @@ function openSupport() {
   }
 }
 
+function openSupport() {
+  const url = cabSupportUrl !== null ? cabSupportUrl : (catalog.support_url || "https://t.me/gytfelsupport");
+  if (!url) { openBot("support"); return; }
+  openExternal(url);
+}
+
 const panel = (title, text, label, onclick) => el("div", { className: "panel" },
   el("h3", { textContent: title }), el("p", { textContent: text }), el("button", { className: "primary", textContent: label, onclick }));
 
 async function loadCabinet() {
+  const reqId = ++cabReqId;
   const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
   $("who").textContent = u ? (u.username ? `@${u.username}` : u.first_name || "") : "";
-  if (catalog.api_url) {
-    if (mine === null) $("cabBody").replaceChildren(el("div", { className: "panel" }, el("p", { textContent: "Загрузка заказов…", style: "margin:0" })));
+  if (catalog && catalog.api_url) {
+    cabLoading = true;
+    cabError = "";
+    if (mine === null || (cabTab === "bonus" && !cabMarketing)) renderCabinet();
     try {
       const resp = await api("/api/my", {});
+      if (reqId !== cabReqId) return;
       mine = resp.orders || [];
       cabMarketing = resp.marketing || null;
       if ("support_url" in resp) cabSupportUrl = resp.support_url || "";
@@ -1089,12 +1112,39 @@ async function loadCabinet() {
         maintState = { on: Boolean(resp.maintenance.on), reason: resp.maintenance.reason || "" };
         syncMaintenanceUI();
       }
-    } catch (e) { mine = []; }
+      if (!cabMarketing) cabError = "Сервер магазина обновляется — нажмите «Повторить» через минуту.";
+    } catch (e) {
+      if (reqId !== cabReqId) return;
+      cabError = e.message || "Не удалось загрузить данные. Проверьте соединение.";
+    } finally {
+      if (reqId === cabReqId) cabLoading = false;
+    }
   } else {
     mine = null;
     cabMarketing = null;
+    cabLoading = false;
+    cabError = "";
   }
   renderCabinet();
+}
+
+async function claimSubBonus(btn) {
+  btn.disabled = true;
+  btn.textContent = "Проверяем…";
+  subBonusMsg = "";
+  try {
+    const r = await api("/api/bonus/claim", {});
+    subBonusOk = true;
+    subBonusMsg = r.already
+      ? `Вы уже получили промокод: ${r.code} (${r.label})`
+      : `🎉 Готово! Ваш промокод: ${r.code} (${r.label})`;
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+    await loadCabinet();
+  } catch (e) {
+    subBonusOk = false;
+    subBonusMsg = e.message || "Не удалось проверить подписку.";
+    renderCabinet();
+  }
 }
 
 function copyBtn(text, label = "Копировать") {
@@ -1117,7 +1167,11 @@ function resendBtn(o) {
 function renderCabinet() {
   const tabs = [["buys", "Покупки"], ["bonus", "Бонусы"], ["support", "Поддержка"]];
   $("cabPills").replaceChildren(...tabs.map(([key, label]) =>
-    el("button", { className: key === cabTab ? "on" : "", textContent: label, onclick: () => { cabTab = key; renderCabinet(); } })));
+    el("button", { className: key === cabTab ? "on" : "", textContent: label, onclick: () => {
+      cabTab = key;
+      if (key === "bonus" && catalog && catalog.api_url && !cabMarketing && !cabLoading) loadCabinet();
+      else renderCabinet();
+    } })));
   const box = $("cabBody");
   if (cabTab === "support") {
     const supUrl = cabSupportUrl !== null ? cabSupportUrl : (catalog.support_url || "https://t.me/gytfelsupport");
@@ -1134,8 +1188,24 @@ function renderCabinet() {
     return;
   }
   if (cabTab === "bonus") {
+    if (cabLoading && !cabMarketing) {
+      box.replaceChildren(el("div", { className: "panel" }, el("p", { textContent: "Загрузка бонусов…", style: "margin:0" })));
+      return;
+    }
     if (!cabMarketing) {
-      box.replaceChildren(panel("Бонусы и рефералы", "Приглашайте друзей и забирайте персональные скидки в чате с ботом.", "Открыть бонусы в боте", () => openBot("ref")));
+      if (catalog && catalog.api_url) {
+        box.replaceChildren(panel(
+          "Не удалось загрузить бонусы",
+          cabError || "Проверьте соединение и попробуйте ещё раз.",
+          "Повторить",
+          () => loadCabinet()));
+      } else {
+        box.replaceChildren(panel(
+          "Бонусы недоступны",
+          "Сервер магазина пока не подключён.",
+          "Перейти к витрине →",
+          () => setTab("shop")));
+      }
       return;
     }
     const cards = [];
@@ -1150,14 +1220,27 @@ function renderCabinet() {
         el("code", { textContent: refLink }),
         el("div", { className: "order-actions" },
           copyBtn(refLink, "📋 Копировать ссылку"),
-          el("button", { className: "primary", textContent: "Поделиться", onclick: () => { if (tg) tg.openTelegramLink(shareUrl); else window.open(shareUrl); } }))));
+          el("button", { className: "primary", textContent: "Поделиться", onclick: () => openExternal(shareUrl) }))));
     }
     const sub = cabMarketing.sub_bonus;
     if (sub && sub.enabled && !sub.claimed) {
-      cards.push(el("div", { className: "order" },
+      const subBtns = [];
+      if (sub.link && /^(https?:\/\/|tg:\/\/)/i.test(sub.link)) {
+        subBtns.push(el("button", { className: "ghost", textContent: "📢 Перейти в канал", onclick: () => openExternal(sub.link) }));
+      }
+      const checkBtn = el("button", { className: "primary", textContent: "Забрать промокод", onclick: () => claimSubBonus(checkBtn) });
+      subBtns.push(checkBtn);
+      const children = [
         el("div", { className: "ttl", textContent: `🎁 Скидка ${sub.label} за подписку` }),
-        el("div", { className: "meta", textContent: "Подпишитесь на наш канал и подтвердите подписку в боте — сразу получите персональный промокод." }),
-        el("button", { className: "primary", textContent: "Забрать промокод", onclick: () => openBot("bonus") })));
+        el("div", { className: "meta", textContent: "Подпишитесь на наш канал и нажмите «Забрать промокод» прямо здесь — скидка начислится мгновенно." }),
+        el("div", { className: "order-actions" }, ...subBtns),
+      ];
+      if (subBonusMsg) {
+        children.push(el("div", { className: "meta " + (subBonusOk ? "ok" : "bad"), textContent: subBonusMsg }));
+      }
+      cards.push(el("div", { className: "order" }, ...children));
+    } else if (subBonusMsg && subBonusOk) {
+      cards.push(el("div", { className: "order" }, el("div", { className: "meta ok", textContent: subBonusMsg, style: "margin-top:0" })));
     }
     const promos = cabMarketing.promos || [];
     if (promos.length) {
@@ -1185,8 +1268,16 @@ function renderCabinet() {
     box.replaceChildren(...(cards.length ? cards : [panel("Бонусов пока нет", "Следите за акциями в магазине.", "Перейти к витрине →", () => setTab("shop"))]));
     return;
   }
+  if (cabLoading && mine === null) {
+    box.replaceChildren(el("div", { className: "panel" }, el("p", { textContent: "Загрузка заказов…", style: "margin:0" })));
+    return;
+  }
   if (mine === null) {
-    box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в боте.", "Открыть мои покупки", () => openBot("my")));
+    if (catalog && catalog.api_url && cabError) {
+      box.replaceChildren(panel("Не удалось загрузить заказы", cabError, "Повторить", () => loadCabinet()));
+    } else {
+      box.replaceChildren(panel("Покупки в чате с ботом", "Здесь они появятся после подключения адреса API. Пока все покупки и ключи доступны в боте.", "Открыть мои покупки", () => openBot("my")));
+    }
     return;
   }
   const access = mine.filter((o) => o.status === "paid" && (o.access.length || o.files));
@@ -1394,7 +1485,13 @@ fetch("products.json", { cache: "no-store" })
     viaMenu = !data.api_url;   // есть адрес API: заказ и оплата идут внутри магазина
     document.title = data.shop_name;
     pruneCart();
-    render(true);
+    if (startRoute) {
+      cabTab = startRoute[1];
+      render(false);
+      setTab(startRoute[0]);
+    } else {
+      render(true);
+    }
     refreshStock();
     refreshHealth();
   })
