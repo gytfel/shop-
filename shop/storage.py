@@ -1067,6 +1067,38 @@ def review_summary() -> dict:
     }
 
 
+def list_public_reviews(min_rating: int = 4, limit: int = 20) -> list[dict]:
+    """Публичные хорошие отзывы (не скрытые, с оценкой >= min_rating) для витрины Mini App."""
+    rows = get_conn().execute(
+        "SELECT author, items_text, rating, comment, created FROM reviews "
+        "WHERE hidden = 0 AND rating >= ? "
+        "ORDER BY (comment != '') DESC, created DESC LIMIT ?",
+        (int(min_rating), max(1, min(50, int(limit)))),
+    ).fetchall()
+    return [
+        {
+            "author": r["author"] or "Покупатель",
+            "items": r["items_text"] or "Покупка",
+            "rating": int(r["rating"]),
+            "comment": r["comment"] or "",
+            "date": int(r["created"]),
+        }
+        for r in rows
+    ]
+
+
+def public_review_summary(min_rating: int = 4) -> dict:
+    row = get_conn().execute(
+        "SELECT COUNT(*) AS cnt, AVG(rating) AS avg_r FROM reviews WHERE hidden = 0 AND rating >= ?",
+        (int(min_rating),),
+    ).fetchone()
+    cnt = int(row["cnt"] or 0)
+    return {
+        "count": cnt,
+        "avg": round(float(row["avg_r"]), 1) if cnt and row["avg_r"] is not None else 0.0,
+    }
+
+
 def sources_stats(limit: int = 15) -> list[dict]:
     """Аналитика по UTM-меткам (?start=src_...) и реферальным переходам."""
     conn = get_conn()
