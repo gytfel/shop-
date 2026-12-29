@@ -38,6 +38,8 @@ from shop.storage import (
     list_user_orders,
     list_user_personal_promos,
     maintenance_state,
+    list_public_reviews,
+    public_review_summary,
     ref_percent,
     save_order,
     stars_enabled,
@@ -53,7 +55,7 @@ _WEBAPP_SECRET = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).dig
 
 
 def verify_init_data(init_data: str) -> dict | None:
-    """Проверяет подпись Telegram (initData) и возвращает данные пользователя."""
+    """Проверет подпись Telegram (initData) и возвращает данные пользователя."""
     try:
         pairs = dict(parse_qsl(init_data, keep_blank_values=True))
         received = pairs.pop("hash")
@@ -375,6 +377,17 @@ async def api_stock(request: web.Request) -> web.Response:
     return web.json_response(all_available_stocks())
 
 
+async def api_reviews(request: web.Request) -> web.Response:
+    """Хорошие отзывы (4–5⭐, не скрытые) для показа в Mini App без персональных ID."""
+    summary = public_review_summary(min_rating=4)
+    rows = list_public_reviews(min_rating=4, limit=20)
+    return web.json_response({
+        "count": summary["count"],
+        "avg": summary["avg"],
+        "reviews": rows,
+    })
+
+
 async def api_cancel(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
@@ -402,6 +415,7 @@ async def start_api() -> web.AppRunner | None:
         web.post("/api/status", api_status),
         web.post("/api/cancel", api_cancel),
         web.get("/api/stock", api_stock),
+        web.get("/api/reviews", api_reviews),
         web.post("/api/hook/{secret}/{kind}", api_hook),
         web.post("/api/my", api_my),
         web.post("/api/bonus/claim", api_bonus_claim),
