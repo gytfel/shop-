@@ -55,7 +55,7 @@ _WEBAPP_SECRET = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).dig
 
 
 def verify_init_data(init_data: str) -> dict | None:
-    """Проверет подпись Telegram (initData) и возвращает данные пользователя."""
+    """Проверяет подпись Telegram (initData) и возвращает данные пользователя."""
     try:
         pairs = dict(parse_qsl(init_data, keep_blank_values=True))
         received = pairs.pop("hash")
