@@ -25,7 +25,6 @@ from shop.payments import (
 from shop.state import STATE, alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
-    claim_sub_bonus_promo,
     get_order,
     get_promo,
     get_review_by_order,
@@ -43,6 +42,7 @@ from shop.storage import (
     support_contact,
     touch_user,
     update_order_status,
+    verify_sub_bonus_claim,
 )
 
 router = Router()
@@ -196,14 +196,18 @@ def _sub_bonus_label(cfg: dict) -> str:
     return f"-{cfg['value']}%" if cfg["kind"] == "pct" else f"-{cfg['value']} {PAY_SIGN}"
 
 
-def _sub_bonus_keyboard(cfg: dict, include_check: bool = True) -> InlineKeyboardMarkup | None:
-    rows = []
+def _open_bonus_webapp_btn() -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="🎁 Открыть бонусы в магазине", web_app=WebAppInfo(url=webapp_menu_url("bonus")))
+
+
+def _sub_bonus_keyboard(cfg: dict, include_check: bool = True) -> InlineKeyboardMarkup:
+    rows = [[_open_bonus_webapp_btn()]]
     link = (cfg.get("link") or "").strip()
     if link.startswith(("https://", "http://", "tg://")):
         rows.append([InlineKeyboardButton(text="📢 Перейти в канал", url=link)])
     if include_check:
         rows.append([InlineKeyboardButton(text="✅ Проверить подписку и забрать скидку", callback_data="sub:check")])
-    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(Command("ref"))
@@ -238,7 +242,7 @@ async def cmd_ref(message: Message) -> None:
     else:
         lines.append("\nАктивных персональных промокодов пока нет.")
 
-    kb = None
+    kb_rows = [[_open_bonus_webapp_btn()]]
     if pct > 0 and link:
         share_url = (
             "https://t.me/share/url?url="
@@ -246,16 +250,20 @@ async def cmd_ref(message: Message) -> None:
             + "&text="
             + quote("Загляни в этот магазин 👇", safe="")
         )
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)]])
-    await message.answer("\n".join(lines), reply_markup=kb)
+        kb_rows.append([InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)])
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
 
 
 @router.message(Command("bonus"))
 async def cmd_bonus(message: Message) -> None:
     touch_user(message.from_user)
+    open_kb = InlineKeyboardMarkup(inline_keyboard=[[_open_bonus_webapp_btn()]])
     cfg = sub_bonus_config()
     if not cfg["channel"]:
-        await message.answer("🎁 Акция с бонусом за подписку на канал сейчас не активна. Посмотреть реферальные бонусы: /ref")
+        await message.answer(
+            "🎁 Акция с бонусом за подписку на канал сейчас не активна. Посмотреть реферальные бонусы можно в магазине:",
+            reply_markup=open_kb,
+        )
         return
     mkt = get_user_marketing(message.from_user.id)
     if mkt["sub_promo"]:
@@ -267,12 +275,14 @@ async def cmd_bonus(message: Message) -> None:
             await message.answer(
                 f"🎁 Вы уже получили бонус за подписку!\n\n"
                 f"🎟 Ваш промокод: <code>{html.escape(code)}</code> ({lbl})\n"
-                "Введите его в корзине при оформлении заказа."
+                "Введите его в корзине при оформлении заказа.",
+                reply_markup=open_kb,
             )
         else:
             await message.answer(
                 f"🎁 Вы уже получали бонусный промокод за подписку (<code>{html.escape(code)}</code>) — "
-                "он уже использован или истёк.\nПриглашайте друзей и получайте новые скидки: /ref"
+                "он уже использован или истёк.\nПриглашайте друзей и получайте новые скидки в магазине:",
+                reply_markup=open_kb,
             )
         return
     lbl = _sub_bonus_label(cfg)
@@ -290,42 +300,25 @@ async def sub_check_button(call: CallbackQuery, bot: Bot) -> None:
     if not check_rate_limit("sub_check", call.from_user.id, 6, 60):
         await call.answer("Слишком много проверок. Подождите минуту.", show_alert=True)
         return
-    cfg = sub_bonus_config()
-    if not cfg["channel"]:
-        await call.answer("Акция сейчас отключена.", show_alert=True)
+    status, msg, data = await verify_sub_bonus_claim(bot, call.from_user.id)
+    if status not in ("ok", "already"):
+        await call.answer(msg, show_alert=True)
         return
-    mkt = get_user_marketing(call.from_user.id)
-    if mkt["sub_promo"]:
-        await call.answer("Вы уже получали этот промокод.", show_alert=True)
+    open_kb = InlineKeyboardMarkup(inline_keyboard=[[_open_bonus_webapp_btn()]])
+    code = data["code"]
+    lbl = data["label"]
+    if status == "already" and not data.get("created"):
+        await call.answer(msg, show_alert=True)
         try:
             await call.message.edit_text(
-                f"🎁 Вы уже получили промокод за подписку: <code>{html.escape(mkt['sub_promo'])}</code>\n"
-                "Введите его в корзине при оформлении заказа."
+                f"🎁 Вы уже получили промокод за подписку: <code>{html.escape(code)}</code>\n"
+                "Введите его в корзине при оформлении заказа.",
+                reply_markup=open_kb,
             )
         except Exception:
             pass
         return
-    try:
-        member = await bot.get_chat_member(cfg["channel"], call.from_user.id)
-    except Exception as e:
-        logging.warning("Не удалось проверить подписку на %s для %s: %s", cfg["channel"], call.from_user.id, e)
-        await alert_admin(
-            "sub_check",
-            f"Не удалось проверить подписку на канал {cfg['channel']} (проверьте, что бот добавлен в админы канала): {e}",
-        )
-        await call.answer("Не удалось проверить подписку. Попробуйте чуть позже.", show_alert=True)
-        return
-    raw_status = getattr(member, "status", "")
-    status = str(getattr(raw_status, "value", raw_status)).lower()
-    is_member = status in ("member", "administrator", "creator") or (
-        status == "restricted" and bool(getattr(member, "is_member", False))
-    )
-    if not is_member:
-        await call.answer("Похоже, вы ещё не подписаны на канал. Подпишитесь и нажмите снова.", show_alert=True)
-        return
-    code, created = claim_sub_bonus_promo(call.from_user.id, cfg["kind"], cfg["value"])
-    lbl = _sub_bonus_label(cfg)
-    await call.answer("🎉 Промокод выдан!" if created else "Вы уже получали этот промокод.")
+    await call.answer(msg)
     msg_text = (
         f"🎉 <b>Спасибо за подписку!</b>\n\n"
         f"Ваш персональный промокод на <b>{lbl}</b>:\n"
@@ -333,9 +326,9 @@ async def sub_check_button(call: CallbackQuery, bot: Bot) -> None:
         "Код одноразовый, действует 30 дней и работает только у вас — введите его в корзине магазина."
     )
     try:
-        await call.message.edit_text(msg_text)
+        await call.message.edit_text(msg_text, reply_markup=open_kb)
     except Exception:
-        await call.message.answer(msg_text)
+        await call.message.answer(msg_text, reply_markup=open_kb)
 
 
 async def _notify_admin_review(bot: Bot, rev: dict) -> None:
