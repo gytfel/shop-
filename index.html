@@ -1440,15 +1440,14 @@ function renderCabinet() {
       return;
     }
     const cards = [];
-    const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
-    const refLink = cabMarketing.ref_link || (catalog.bot_username && u && u.id ? `https://t.me/${catalog.bot_username}?start=ref_${u.id}` : "");
+    const refLink = cabMarketing.ref_link || "";
     if (cabMarketing.ref_pct > 0 && refLink) {
       const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent("Загляни в этот магазин 👇")}`;
       cards.push(el("div", { className: "order" },
         el("div", { className: "ttl", textContent: `👥 Пригласите друга — бонус ${cabMarketing.ref_pct}%` }),
         el("div", { className: "meta", textContent: `Приглашено: ${cabMarketing.referrals || 0} · Купили: ${cabMarketing.referral_buyers || 0}` }),
         el("div", { className: "meta", textContent: `За каждый оплаченный заказ друга вы получите личный промокод на ${cabMarketing.ref_pct}% от суммы заказа.` }),
-        el("code", { textContent: refLink }),
+        el("code", { textContent: refLink, style: "font-size:12px" }),
         el("div", { className: "order-actions" },
           copyBtn(refLink, "📋 Копировать ссылку"),
           el("button", { className: "primary", textContent: "Поделиться", onclick: () => openExternal(shareUrl) }))));
