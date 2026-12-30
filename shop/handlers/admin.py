@@ -93,11 +93,13 @@ from shop.storage import (
     set_setting,
     set_sheet_map,
     set_user_unsub,
+    set_welcome_text,
     sources_stats,
     stars_enabled,
     stats_text,
     sub_bonus_config,
     support_contact,
+    welcome_text,
     update_order_status,
     upsert_mail_base_rows,
     user_counts,
@@ -167,6 +169,7 @@ ADMIN_COMMANDS_TEXT = (
     "/photo <code>id</code> — сменить или убрать фото товара\n"
     "/delete <code>id</code> — удалить товар\n"
     "/shopname <code>название</code> — название магазина\n"
+    "/welcome <code>текст</code> — текст приветствия /start (или <code>off</code>)\n"
     "/banner — настроить верхний баннер витрины\n"
     "/caticon <code>категория иконка</code> — иконка категории (эмодзи или фото)\n"
     "/cancel — отменить текущее действие"
@@ -2265,6 +2268,37 @@ async def cmd_shopname(message: Message, command: CommandObject) -> None:
         await message.answer(f"Не сохранилось: {html.escape(str(e))}")
         return
     await message.answer(f"✅ Название магазина: <b>{html.escape(name)}</b>.")
+
+
+@router.message(Command("welcome"))
+async def cmd_welcome(message: Message, command: CommandObject) -> None:
+    arg = (command.args or "").strip()
+    if not arg:
+        cur = welcome_text()
+        if cur:
+            await message.answer(
+                f"👋 <b>Текущее приветствие /start (свой текст):</b>\n\n{html.escape(cur)}\n\n"
+                "Изменить: <code>/welcome Новый текст</code> (можно вставить <code>{shop_name}</code>)\n"
+                "Вернуть стандартное приветствие: <code>/welcome off</code>"
+            )
+        else:
+            await message.answer(
+                "👋 Сейчас включено <b>стандартное приветствие /start</b> с блоком преимуществ, бонусами и кнопками магазина.\n\n"
+                "Задать свой текст: <code>/welcome Ваш текст</code>\n"
+                "<i>Поддерживается подстановка <code>{shop_name}</code> и переносы строк.</i>"
+            )
+        return
+    if arg.lower() in ("off", "default", "reset", "-"):
+        set_welcome_text("")
+        await message.answer("✅ Возвращено стандартное приветствие /start.")
+        return
+    saved = set_welcome_text(arg)
+    catalog, _ = await read_catalog()
+    preview = html.escape(saved).replace("{shop_name}", html.escape(catalog.get("shop_name", "Магазин")))
+    await message.answer(
+        f"✅ Приветствие /start обновлено:\n\n{preview}\n\n"
+        "<i>Вернуть стандартный вариант: /welcome off</i>"
+    )
 
 
 @router.message(Command("banner"))
