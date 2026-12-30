@@ -126,6 +126,25 @@ def plain(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
+def escape_html_truncate(text: str, max_len: int) -> str:
+    """Экранирует HTML и безопасно обрезает до max_len символов, не разрывая HTML-сущности."""
+    s = str(text or "")
+    if max_len <= 0 or not s:
+        return ""
+    escaped = html.escape(s)
+    if len(escaped) <= max_len:
+        return escaped
+    out: list[str] = []
+    cur = 0
+    for ch in s:
+        esc = html.escape(ch)
+        if cur + len(esc) > max_len:
+            break
+        out.append(esc)
+        cur += len(esc)
+    return "".join(out)
+
+
 def order_lock(order_id: str) -> asyncio.Lock:
     return ORDER_LOCKS.setdefault(order_id, asyncio.Lock())
 
