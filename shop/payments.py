@@ -24,7 +24,9 @@ from shop.catalog import OutOfStock, build_order, read_catalog
 from shop.state import STATE, alert_admin, check_rate_limit, cleanup_order_locks, get_http_session, order_lock, shop_keyboard
 from shop.storage import (
     ORDER_TTL,
+    PAY_INIT_TTL,
     PAY_SIGN,
+    PAY_WINDOW,
     append_order_pay,
     commit_paid_order,
     count_user_pending_orders,
@@ -106,6 +108,29 @@ def apply_promo(
     discount = max(0, subtotal - final_total)
     label = f"-{val}%" if kind == "pct" else f"-{val} {PAY_SIGN}"
     return code, discount, final_total, label
+
+
+def validate_order_promo(order: dict, now: float | None = None) -> str | None:
+    """Повторно проверяет промокод заказа перед оплатой (защита от повторного использования и истечения)."""
+    code = (order.get("promo") or "").strip().upper()
+    if not code:
+        return None
+    now = time.time() if now is None else now
+    promo = get_promo(code)
+    if not promo:
+        return "Промокод в этом заказе больше недействителен. Оформите новый заказ."
+    owner_id = int(promo.get("owner_id") or 0)
+    if owner_id and int(order.get("user_id") or 0) != owner_id:
+        return "Этот промокод персональный и не подходит для данного аккаунта."
+    if promo.get("expires") and now >= promo["expires"]:
+        return "Срок действия промокода в этом заказе истёк. Оформите новый заказ."
+    limit = int(promo.get("limit", 0))
+    if limit:
+        used = int(promo.get("used", 0))
+        others = promo_reserved(code, now, exclude_order_id=order["id"])
+        if used + others >= limit:
+            return "Лимит использований промокода уже исчерпан. Оформите новый заказ."
+    return None
 
 
 def stars_total(items: list, final_total: int | None = None, subtotal: int | None = None) -> int:
@@ -306,10 +331,12 @@ async def order_paid_via(order: dict) -> str | None:
     return None
 
 
-async def mark_paid(bot: Bot, order: dict, method: str) -> None:
-    applied, parts, manual, rem = commit_paid_order(order, method, build_delivery_parts)
+async def mark_paid(bot: Bot, order: dict, method: str) -> bool:
+    applied, parts, manual, rem = commit_paid_order(
+        order, method, build_delivery_parts, enforce_promo=(method == "stars")
+    )
     if not applied:
-        return
+        return False
 
     via = METHOD_LABELS.get(method, method)
     if method == "stars" and order.get("stars"):
@@ -366,6 +393,7 @@ async def mark_paid(bot: Bot, order: dict, method: str) -> None:
             )
         except Exception:
             logging.debug("Не удалось уведомить реферера %s о промокоде %s", reward["referrer_id"], reward["code"])
+    return True
 
 
 def stars_prices(order: dict) -> list[LabeledPrice]:
@@ -450,7 +478,7 @@ async def check_pending(bot: Bot) -> None:
     """Проверяет неоплаченные заказы: закрывает просроченные, подтверждает оплаты и шлёт напоминания."""
     now = time.time()
     rem_sec = remind_after_minutes() * 60
-    rem_max_age = min(ORDER_TTL - 600, 4 * 3600)
+    rem_max_age = max(60, PAY_INIT_TTL - 120)
     pending = list_pending_orders()
     still_pending: set[str] = set()
 
@@ -461,7 +489,7 @@ async def check_pending(bot: Bot) -> None:
             if not order or order["status"] != "pending":
                 continue
             age = now - order["created"]
-            if age > ORDER_TTL:
+            if age > ORDER_TTL or (not order.get("pay") and age > PAY_WINDOW):
                 update_order_status(oid, "expired")
                 continue
             if order.get("pay"):
