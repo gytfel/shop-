@@ -11,7 +11,7 @@ from shop.api import start_api
 from shop.handlers import admin_router, common_router, user_router
 from shop.payments import CRYPTO_ON, PLATEGA_ON, WEBHOOK_ON, payment_watcher
 from shop.state import STATE, alert_admin, close_http_session, menu_watcher, sync_menu_button
-from shop.storage import backup_watcher, close_db, health_watcher, init_db, stars_enabled
+from shop.storage import backup_watcher, close_db, health_watcher, init_db, stars_enabled, sync_bot_profile
 
 dp = Dispatcher()
 
@@ -76,6 +76,7 @@ async def main() -> None:
         BotCommand(command="delete", description="Удалить товар"),
         BotCommand(command="shopname", description="Название магазина"),
         BotCommand(command="welcome", description="Текст приветствия /start"),
+        BotCommand(command="botdesc", description="Описание до нажатия Start"),
         BotCommand(command="banner", description="Баннер витрины"),
         BotCommand(command="caticon", description="Иконка категории"),
     ]
@@ -86,6 +87,7 @@ async def main() -> None:
         except Exception:
             logging.exception("Не удалось задать команды админа. Напишите боту /start и перезапустите его")
     await sync_menu_button(bot, force=True)
+    await sync_bot_profile(bot)
 
     api_runner = await start_api()
     if STATE.get("api_error"):
