@@ -23,7 +23,7 @@ from shop.payments import (
     send_stars_invoice,
     validate_order_promo,
 )
-from shop.state import STATE, alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
+from shop.state import STATE, alert_admin, check_rate_limit, escape_html_truncate, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
     get_order,
@@ -478,7 +478,7 @@ async def support_send(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     await state.clear()
     sender = message.from_user
-    clean_name = " ".join((sender.full_name or "").split())
+    clean_name = " ".join((sender.full_name or "").split())[:80]
     who = f'<a href="tg://user?id={sender.id}">{html.escape(clean_name) or sender.id}</a>'
     if sender.username:
         who += f" (@{sender.username})"
@@ -486,13 +486,16 @@ async def support_send(message: Message, state: FSMContext, bot: Bot) -> None:
     hint = "\n\n<i>Ответьте на это сообщение (Reply), и ответ уйдёт покупателю.</i>"
     try:
         if message.text:
-            await bot.send_message(ADMIN_ID, f"{head}\n\n{html.escape(message.text)}{hint}")
+            body = escape_html_truncate(message.text, max(0, 4000 - len(head) - len(hint) - 2))
+            await bot.send_message(ADMIN_ID, f"{head}\n\n{body}{hint}")
         elif message.photo:
-            cap = f"{head}\n\n{html.escape(message.caption)}" if message.caption else head
-            await bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=(cap[:900] + hint))
+            body = escape_html_truncate(message.caption or "", max(0, 980 - len(head) - len(hint) - 2))
+            cap = f"{head}\n\n{body}{hint}" if body else f"{head}{hint}"
+            await bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=cap)
         elif message.document:
-            cap = f"{head}\n\n{html.escape(message.caption)}" if message.caption else head
-            await bot.send_document(ADMIN_ID, message.document.file_id, caption=(cap[:900] + hint))
+            body = escape_html_truncate(message.caption or "", max(0, 980 - len(head) - len(hint) - 2))
+            cap = f"{head}\n\n{body}{hint}" if body else f"{head}{hint}"
+            await bot.send_document(ADMIN_ID, message.document.file_id, caption=cap)
         else:
             await bot.send_message(ADMIN_ID, head + hint)
             await message.copy_to(ADMIN_ID)
