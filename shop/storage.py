@@ -557,6 +557,17 @@ def support_contact() -> tuple[str, str]:
     return f"@{val}", f"https://t.me/{val}"
 
 
+def welcome_text() -> str:
+    """Пользовательский текст приветствия /start (пустая строка = шаблон по умолчанию)."""
+    return str(get_setting("welcome_text", "") or "").strip()
+
+
+def set_welcome_text(text: str) -> str:
+    clean = str(text or "").strip()[:1500]
+    set_setting("welcome_text", clean)
+    return clean
+
+
 def get_sheet_map() -> dict[str, str]:
     raw = get_setting("sheet_map", {})
     if not isinstance(raw, dict):
