@@ -44,7 +44,7 @@ from shop.accounts import (
 )
 from shop.catalog import delete_file, put_file, read_catalog, save_catalog
 from shop.payments import CRYPTO_ON, METHOD_LABELS, PLATEGA_ON, WEBHOOK_ON
-from shop.state import BACKGROUND, PENDING_IMPORTS, STATE, plain
+from shop.state import BACKGROUND, PENDING_IMPORTS, STATE, escape_html_truncate, plain
 from shop.storage import (
     PAY_SIGN,
     active_user_ids,
@@ -400,7 +400,13 @@ def _render_settings_text() -> str:
         )
         db_ok = "✅" if (h.get("db") or {}).get("ok") else "⚠️"
         api_ok = "✅" if (h.get("api") or {}).get("ok") else "⚠️"
-        health_lines.append(f"🩺 Watchdog: диск {disk_s} · БД {db_ok} · API {api_ok}")
+        ext_h = h.get("ext_api") or {}
+        ext_part = (
+            f" · HTTPS {'✅' if ext_h.get('ok') else '⚠️'}"
+            if ext_h and ext_h.get("detail") not in (None, "", "не задан", "не проверялось")
+            else ""
+        )
+        health_lines.append(f"🩺 Watchdog: диск {disk_s} · БД {db_ok} · API {api_ok}{ext_part}")
         if h.get("issues"):
             health_lines.append("⚠️ Проблемы: " + "; ".join(html.escape(v) for v in h["issues"].values()))
     lm = last_db_maintenance()
@@ -1288,12 +1294,12 @@ async def run_broadcast(bot: Bot, payload: dict) -> None:
     for uid in targets:
         try:
             if payload["kind"] == "text":
-                await bot.send_message(uid, html.escape(payload["text"]), reply_markup=unsub_kb)
+                await bot.send_message(uid, escape_html_truncate(payload["text"], 4000), reply_markup=unsub_kb)
             elif payload["kind"] == "photo":
-                cap = html.escape(payload["caption"])[:1000] or None
+                cap = escape_html_truncate(payload.get("caption", ""), 1000) or None
                 await bot.send_photo(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
             else:
-                cap = html.escape(payload["caption"])[:1000] or None
+                cap = escape_html_truncate(payload.get("caption", ""), 1000) or None
                 await bot.send_document(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
             ok += 1
         except Exception as e:
@@ -1302,12 +1308,12 @@ async def run_broadcast(bot: Bot, payload: dict) -> None:
                 await asyncio.sleep(float(retry) + 0.5)
                 try:
                     if payload["kind"] == "text":
-                        await bot.send_message(uid, html.escape(payload["text"]), reply_markup=unsub_kb)
+                        await bot.send_message(uid, escape_html_truncate(payload["text"], 4000), reply_markup=unsub_kb)
                     elif payload["kind"] == "photo":
-                        cap = html.escape(payload["caption"])[:1000] or None
+                        cap = escape_html_truncate(payload.get("caption", ""), 1000) or None
                         await bot.send_photo(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
                     else:
-                        cap = html.escape(payload["caption"])[:1000] or None
+                        cap = escape_html_truncate(payload.get("caption", ""), 1000) or None
                         await bot.send_document(uid, payload["file_id"], caption=cap, reply_markup=unsub_kb)
                     ok += 1
                     continue
@@ -2122,8 +2128,8 @@ async def cmd_refund(message: Message, command: CommandObject, bot: Bot) -> None
 @router.message(Command("price"))
 async def set_price(message: Message, command: CommandObject) -> None:
     parts = (command.args or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /price id цена\nНапример: /price tshirt 1500")
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 1:
+        await message.answer("Формат: /price id цена (целое число от 1)\nНапример: /price tshirt 1500")
         return
     catalog, sha = await read_catalog(force=True)
     product = next((p for p in catalog["products"] if p["id"] == parts[0]), None)
@@ -2416,8 +2422,8 @@ async def edit_product(message: Message, command: CommandObject) -> None:
         product.pop("details", None)
         shown = "убрано"
     elif key in ("price", "stars"):
-        if not value.isdigit():
-            await message.answer("Нужно целое число, например 1500")
+        if not value.isdigit() or int(value) < 1:
+            await message.answer("Нужно целое число больше 0, например 1500")
             return
         product[key] = int(value)
         shown = str(product[key])
@@ -2447,10 +2453,11 @@ async def add_name(message: Message, state: FSMContext) -> None:
 
 @router.message(Add.price, F.text)
 async def add_price(message: Message, state: FSMContext) -> None:
-    if not message.text.strip().isdigit():
-        await message.answer("Нужно целое число, например 1500")
+    raw_price = message.text.strip()
+    if not raw_price.isdigit() or int(raw_price) < 1:
+        await message.answer("Нужно целое число больше 0, например 1500")
         return
-    await state.update_data(price=int(message.text))
+    await state.update_data(price=int(raw_price))
     await state.set_state(Add.category)
     catalog, _ = await read_catalog()
     categories = ", ".join(sorted({p["category"] for p in catalog["products"]}))
@@ -2552,13 +2559,18 @@ async def support_reply(message: Message, bot: Bot) -> None:
         return
     try:
         if message.text:
-            await bot.send_message(uid, f"💬 <b>Ответ продавца:</b>\n\n{html.escape(message.text)}")
+            prefix = "💬 <b>Ответ продавца:</b>\n\n"
+            await bot.send_message(uid, prefix + escape_html_truncate(message.text, 4000 - len(prefix)))
         elif message.photo:
-            cap = "💬 <b>Ответ продавца</b>" + (f"\n\n{html.escape(message.caption)}" if message.caption else "")
-            await bot.send_photo(uid, message.photo[-1].file_id, caption=cap[:1000])
+            prefix = "💬 <b>Ответ продавца</b>"
+            body = escape_html_truncate(message.caption or "", 1000 - len(prefix) - 2)
+            cap = f"{prefix}\n\n{body}" if body else prefix
+            await bot.send_photo(uid, message.photo[-1].file_id, caption=cap)
         elif message.document:
-            cap = "💬 <b>Ответ продавца</b>" + (f"\n\n{html.escape(message.caption)}" if message.caption else "")
-            await bot.send_document(uid, message.document.file_id, caption=cap[:1000])
+            prefix = "💬 <b>Ответ продавца</b>"
+            body = escape_html_truncate(message.caption or "", 1000 - len(prefix) - 2)
+            cap = f"{prefix}\n\n{body}" if body else prefix
+            await bot.send_document(uid, message.document.file_id, caption=cap)
         else:
             await bot.send_message(uid, "💬 <b>Ответ продавца:</b>")
             await message.copy_to(uid)
