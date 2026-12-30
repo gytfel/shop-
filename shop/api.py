@@ -73,14 +73,34 @@ def json_error(message: str, status: int = 400) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
+def _client_ip(request: web.Request) -> str:
+    remote = getattr(request, "remote", None) or "unknown"
+    headers = getattr(request, "headers", None) or {}
+    if remote in ("127.0.0.1", "::1"):
+        xff = str(headers.get("X-Forwarded-For", "") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+    return str(remote)
+
+
 @web.middleware
 async def cors(request: web.Request, handler):
-    resp = web.Response(status=204) if request.method == "OPTIONS" else await handler(request)
+    if request.method == "OPTIONS":
+        resp = web.Response(status=204)
+    else:
+        try:
+            resp = await handler(request)
+        except web.HTTPException as ex:
+            resp = ex
     resp.headers.update({
         "Access-Control-Allow-Origin": ORIGIN,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
         "Access-Control-Max-Age": "600",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
     })
     return resp
 
@@ -102,6 +122,10 @@ def own_order(body: dict, user: dict) -> dict | None:
 
 
 async def api_health(request: web.Request) -> web.Response:
+    headers = getattr(request, "headers", None) or {}
+    is_local_probe = (getattr(request, "remote", None) in ("127.0.0.1", "::1")) and not headers.get("X-Forwarded-For")
+    if not is_local_probe and not check_rate_limit("health", _client_ip(request), 60, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     maint = maintenance_state()
     return web.json_response({
         "ok": True,
@@ -158,6 +182,12 @@ async def api_order(request: web.Request) -> web.Response:
             429,
         )
     catalog, _ = await read_catalog()
+    if count_user_pending_orders(user["id"]) >= MAX_PENDING_PER_USER:
+        return json_error(
+            f"У вас уже есть {MAX_PENDING_PER_USER} неоплаченных заказа. "
+            "Оплатите или отмените один из них в разделе «Кабинет → История заказов».",
+            429,
+        )
     try:
         text, subtotal, items = build_order(body, catalog)
         text, total, discount, stars, promo_code = apply_order_promo(
@@ -254,6 +284,8 @@ async def api_status(request: web.Request) -> web.Response:
     user, body = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("status", user["id"], 45, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     order = own_order(body, user)
     if not order:
         return json_error("Заказ не найден.", 404)
@@ -262,6 +294,8 @@ async def api_status(request: web.Request) -> web.Response:
 
 async def api_hook(request: web.Request) -> web.Response:
     """Сигнал от Platega или CryptoBot. Содержимому не верим: он только запускает проверку статуса у платёжки."""
+    if not check_rate_limit("hook", _client_ip(request), 60, 60):
+        return json_error("Слишком много запросов.", 429)
     secret = request.match_info.get("secret", "")
     kind = request.match_info.get("kind", "")
     if (
@@ -282,6 +316,8 @@ async def api_my(request: web.Request) -> web.Response:
     user, _ = await api_user(request)
     if not user:
         return json_error("Откройте магазин из Telegram.", 401)
+    if not check_rate_limit("my", user["id"], 20, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     mine = list_user_orders(user["id"], limit=30)
     rows = []
     for o in mine:
@@ -384,11 +420,15 @@ async def api_resend(request: web.Request) -> web.Response:
 
 
 async def api_stock(request: web.Request) -> web.Response:
+    if not check_rate_limit("stock", _client_ip(request), 30, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     return web.json_response(all_available_stocks())
 
 
 async def api_reviews(request: web.Request) -> web.Response:
     """Хорошие отзывы (4–5⭐, не скрытые) для показа в Mini App без персональных ID."""
+    if not check_rate_limit("reviews", _client_ip(request), 30, 60):
+        return json_error("Слишком много запросов. Подождите немного.", 429)
     summary = public_review_summary(min_rating=4)
     rows = list_public_reviews(min_rating=4, limit=20)
     return web.json_response({
