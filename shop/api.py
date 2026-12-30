@@ -12,7 +12,7 @@ from aiohttp import web
 
 import config
 from config import ADMIN_ID, API_PORT, BOT_TOKEN, MAX_PENDING_PER_USER, WEBAPP_URL, WEBHOOK_SECRET
-from shop.accounts import all_available_stocks, ensure_order_reserve, send_parts
+from shop.accounts import all_available_stocks, ensure_order_reserve, is_order_pay_expired, send_parts
 from shop.catalog import OutOfStock, build_order, read_catalog
 from shop.payments import (
     CRYPTO_ON,
@@ -27,6 +27,7 @@ from shop.payments import (
     new_order_id,
     stars_link,
     stars_total,
+    validate_order_promo,
 )
 from shop.state import BACKGROUND, STATE, alert_admin, check_rate_limit, order_lock, plain
 from shop.storage import (
@@ -221,6 +222,15 @@ async def api_pay(request: web.Request) -> web.Response:
         order = own_order(body, user)
         if not order or order["status"] != "pending" or method not in dict(methods_for(order)):
             return json_error("Заказ не найден или уже закрыт.", 404)
+        if is_order_pay_expired(order):
+            if not order.get("pay"):
+                update_order_status(order["id"], "expired")
+            return json_error("Время на оплату заказа истекло. Оформите новый заказ.", 409)
+        promo_err = validate_order_promo(order)
+        if promo_err:
+            if not order.get("pay"):
+                update_order_status(order["id"], "expired")
+            return json_error(promo_err, 409)
         short = ensure_order_reserve(order)
         if short:
             return json_error(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", 409)
