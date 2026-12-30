@@ -55,8 +55,10 @@ from shop.storage import (
     clear_product_keys,
     collect_system_health,
     current_stars_rate,
+    custom_bot_description,
     delete_delivery_product,
     delete_promo,
+    effective_bot_description,
     existing_hashes,
     existing_queued_hashes,
     get_order,
@@ -87,6 +89,7 @@ from shop.storage import (
     run_db_maintenance,
     save_promo,
     send_backup,
+    set_bot_description,
     set_delivery_text,
     set_maintenance,
     set_review_status,
@@ -170,6 +173,7 @@ ADMIN_COMMANDS_TEXT = (
     "/delete <code>id</code> — удалить товар\n"
     "/shopname <code>название</code> — название магазина\n"
     "/welcome <code>текст</code> — текст приветствия /start (или <code>off</code>)\n"
+    "/botdesc <code>текст</code> — описание до нажатия Start (или <code>off</code>)\n"
     "/banner — настроить верхний баннер витрины\n"
     "/caticon <code>категория иконка</code> — иконка категории (эмодзи или фото)\n"
     "/cancel — отменить текущее действие"
@@ -2299,6 +2303,39 @@ async def cmd_welcome(message: Message, command: CommandObject) -> None:
         f"✅ Приветствие /start обновлено:\n\n{preview}\n\n"
         "<i>Вернуть стандартный вариант: /welcome off</i>"
     )
+
+
+@router.message(Command("botdesc"))
+async def cmd_botdesc(message: Message, command: CommandObject, bot: Bot) -> None:
+    arg = (command.args or "").strip()
+    if not arg:
+        cur = effective_bot_description()
+        kind = "свой текст" if custom_bot_description() else "стандартный текст"
+        await message.answer(
+            f"📌 <b>Описание до нажатия Start ({kind}):</b>\n\n{html.escape(cur)}\n\n"
+            "Изменить (до 512 символов): <code>/botdesc Ваш текст</code>\n"
+            "Вернуть стандартное описание: <code>/botdesc off</code>"
+        )
+        return
+    reset = arg.lower() in ("off", "default", "reset", "-")
+    set_bot_description("" if reset else arg)
+    desc = effective_bot_description()
+    try:
+        await bot.set_my_description(description=desc)
+        set_setting("synced_bot_desc", desc)
+    except Exception as e:
+        await message.answer(
+            f"Сохранено в базе, но Telegram временно не принял обновление: {html.escape(str(e))}\n"
+            "Применится автоматически при следующем перезапуске."
+        )
+        return
+    if reset:
+        await message.answer(f"✅ Возвращено стандартное описание до нажатия Start:\n\n{html.escape(desc)}")
+    else:
+        await message.answer(
+            f"✅ Описание до нажатия Start обновлено в Telegram:\n\n{html.escape(desc)}\n\n"
+            "<i>Вернуть стандартный вариант: /botdesc off</i>"
+        )
 
 
 @router.message(Command("banner"))
