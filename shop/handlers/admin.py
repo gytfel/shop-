@@ -83,6 +83,7 @@ from shop.storage import (
     review_channel,
     review_delay_minutes,
     review_summary,
+    revoke_referral_promos_for_order,
     run_db_maintenance,
     save_promo,
     send_backup,
@@ -2106,7 +2107,12 @@ async def cmd_refund(message: Message, command: CommandObject, bot: Bot) -> None
             await message.answer(f"Telegram не вернул Stars: {html.escape(str(e))}")
             return
     update_order_status(order["id"], "refunded", refunded_at=time.time())
-    await message.answer(f"↩️ Заказ №{order['id']} отмечен как возвращённый. {note}")
+    revoked = revoke_referral_promos_for_order(order["id"])
+    revoked_note = (
+        f" Аннулирован реф. промокод: {', '.join(f'<code>{html.escape(c)}</code>' for c in revoked)}."
+        if revoked else ""
+    )
+    await message.answer(f"↩️ Заказ №{order['id']} отмечен как возвращённый. {note}{revoked_note}")
     try:
         await bot.send_message(order["user_id"], f"↩️ По заказу №{order['id']} оформлен возврат. Вопросы: /support")
     except Exception:
