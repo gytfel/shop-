@@ -16,7 +16,9 @@ from aiogram import Bot
 
 from shop.storage import (
     ORDER_TTL,
+    PAY_INIT_TTL,
     PAY_SIGN,
+    PAY_WINDOW,
     RESERVE_TTL,
     active_reserved_counts,
     all_raw_stocks,
@@ -29,8 +31,12 @@ from shop.storage import (
 
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_XLSX_UNZIP = 20 * 1024 * 1024
+MAX_XLSX_COLS = 100
+MAX_XLSX_ROWS = 20_000
+MAX_XLSX_CELLS = 100_000
+MAX_XLSX_SHARED_STRINGS = 100_000
 MAX_ODS_CELLS = 100_000
-MAX_RESERVE_WINDOW = 60 * 60   # мягкий резерв нельзя бесконечно продлевать дальше 1 ч от создания заказа
+MAX_RESERVE_WINDOW = PAY_WINDOW   # мягкий резерв нельзя бесконечно продлевать дальше 1 ч от создания заказа
 ACCOUNT_DELIMS = ("\t", ";", "|", ":")
 _EMAIL_RE = re.compile(r"^[^@\s:;|]+@[^@\s:;|]+\.[A-Za-z0-9-]+$")
 MAIL_BASE_MAIN = "Почты"
@@ -66,7 +72,14 @@ def all_available_stocks() -> dict[str, int]:
     return {pid: max(0, cnt - reserved.get(pid, 0)) for pid, cnt in raw.items()}
 
 
-def ensure_order_reserve(order: dict) -> str | None:
+def is_order_pay_expired(order: dict, now: float | None = None, *, for_checkout: bool = False) -> bool:
+    """True, если окно оплаты заказа вышло (45 мин для создания счёта, 60 мин для завершения Stars pre_checkout)."""
+    now = time.time() if now is None else now
+    limit = MAX_RESERVE_WINDOW if for_checkout else PAY_INIT_TTL
+    return now >= float(order["created"]) + limit
+
+
+def ensure_order_reserve(order: dict, now: float | None = None) -> str | None:
     """Проверяет остаток перед выставлением счёта и продлевает мягкий резерв (не дольше 1 ч от создания)."""
     asked: dict[str, int] = {}
     names: dict[str, str] = {}
@@ -74,12 +87,12 @@ def ensure_order_reserve(order: dict) -> str | None:
         pid = item["id"]
         asked[pid] = asked.get(pid, 0) + int(item["qty"])
         names[pid] = item["name"]
-    reserved = active_reserved_counts(exclude_order_id=order["id"])
+    now = time.time() if now is None else now
+    reserved = active_reserved_counts(exclude_order_id=order["id"], now=now)
     for pid, need in asked.items():
         total_keys = stock_of(pid)
         if total_keys is not None and need > max(0, total_keys - reserved.get(pid, 0)):
             return names[pid]
-    now = time.time()
     until = min(order["created"] + MAX_RESERVE_WINDOW, now + RESERVE_TTL)
     if until > now:
         order["reserved_until"] = until
@@ -177,7 +190,17 @@ def _is_email_col(col: str) -> bool:
 
 
 def _col_index_from_ref(ref: str) -> int:
-    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    letters = []
+    for ch in ref:
+        up = ch.upper()
+        if "A" <= up <= "Z":
+            letters.append(up)
+            if len(letters) > 4:
+                raise ValueError("Некорректная координата столбца в таблице .xlsx.")
+        elif letters:
+            break
+    if not letters:
+        return 0
     idx = 0
     for ch in letters:
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
@@ -211,6 +234,8 @@ def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
             root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in root:
                 if si.tag.rsplit("}", 1)[-1] == "si":
+                    if len(shared) >= MAX_XLSX_SHARED_STRINGS:
+                        raise ValueError("Слишком много строк в таблице .xlsx.")
                     text_parts = []
                     for child in si:
                         ctag = child.tag.rsplit("}", 1)[-1]
@@ -248,6 +273,8 @@ def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
             raise ValueError("В файле .xlsx не найдено ни одного листа.")
 
         result: list[tuple[str, list[list[str]]]] = []
+        total_cells = 0
+        total_rows = 0
         for sname, path in sheet_targets:
             root = ET.fromstring(zf.read(path))
             rows: list[list[str]] = []
@@ -259,9 +286,9 @@ def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
                 for c_el in row_el:
                     if c_el.tag.rsplit("}", 1)[-1] != "c":
                         continue
-                    ref = c_el.attrib.get("r", "")
-                    col_idx = _col_index_from_ref(ref) if ref else next_idx
-                    next_idx = col_idx + 1
+                    total_cells += 1
+                    if total_cells > MAX_XLSX_CELLS:
+                        raise ValueError("Слишком много ячеек в таблице .xlsx.")
                     ctype = c_el.attrib.get("t", "")
                     val = ""
                     v_el = next((ch for ch in c_el if ch.tag.rsplit("}", 1)[-1] == "v"), None)
@@ -275,8 +302,21 @@ def parse_xlsx_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
                         val = "TRUE" if v_el.text == "1" else "FALSE"
                     elif v_el is not None and v_el.text is not None:
                         val = v_el.text
-                    row_vals[col_idx] = val.strip()
+                    val = val.strip()
+                    ref = c_el.attrib.get("r", "")
+                    if not val:
+                        if not ref:
+                            next_idx += 1
+                        continue
+                    col_idx = _col_index_from_ref(ref) if ref else next_idx
+                    if col_idx >= MAX_XLSX_COLS:
+                        raise ValueError(f"Слишком много столбцов в таблице .xlsx (максимум {MAX_XLSX_COLS}).")
+                    next_idx = col_idx + 1
+                    row_vals[col_idx] = val
                 if row_vals:
+                    total_rows += 1
+                    if total_rows > MAX_XLSX_ROWS:
+                        raise ValueError("Слишком много строк в таблице .xlsx.")
                     max_col = max(row_vals)
                     arr = [row_vals.get(i, "") for i in range(max_col + 1)]
                     while arr and not arr[-1]:
@@ -311,15 +351,23 @@ def parse_ods_sheets(raw: bytes) -> list[tuple[str, list[list[str]]]]:
         sname = table.attrib.get(f"{T}name", "Лист")
         rows: list[list[str]] = []
         for tr in table.findall(f"{T}table-row"):
-            rep_r = int(tr.attrib.get(f"{T}number-rows-repeated", "1"))
+            try:
+                rep_r = max(1, int(tr.attrib.get(f"{T}number-rows-repeated", "1")))
+            except ValueError:
+                rep_r = 1
             row: list[str] = []
             for tc in tr:
                 if tc.tag not in (f"{T}table-cell", f"{T}covered-table-cell"):
                     continue
-                rep_c = int(tc.attrib.get(f"{T}number-columns-repeated", "1"))
+                try:
+                    rep_c = max(1, int(tc.attrib.get(f"{T}number-columns-repeated", "1")))
+                except ValueError:
+                    rep_c = 1
                 val = "\n".join("".join(p.itertext()) for p in tc.findall(f"{TXT}p")).strip()
                 if rep_c > 50 and not val:
                     continue
+                if val and len(row) + rep_c > MAX_XLSX_COLS:
+                    raise ValueError(f"Слишком много столбцов в таблице .ods (максимум {MAX_XLSX_COLS}).")
                 expanded_cells += rep_c
                 if expanded_cells > MAX_ODS_CELLS:
                     raise ValueError("Слишком много ячеек в таблице .ods.")
