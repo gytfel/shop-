@@ -62,7 +62,8 @@ def verify_init_data(init_data: str) -> dict | None:
         received = pairs.pop("hash")
         check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         expected = hmac.new(_WEBAPP_SECRET, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, received) or time.time() - int(pairs["auth_date"]) > 86400:
+        age = time.time() - int(pairs["auth_date"])
+        if not hmac.compare_digest(expected, received) or age > 86400 or age < -300:
             return None
         return json.loads(pairs["user"])
     except Exception:
