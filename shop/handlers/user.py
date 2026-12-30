@@ -12,7 +12,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PreCheckoutQuery, WebAppInfo
 
 from config import ADMIN_ID
-from shop.accounts import available_stock, ensure_order_reserve, send_parts
+from shop.accounts import available_stock, ensure_order_reserve, is_order_pay_expired, send_parts
 from shop.catalog import read_catalog
 from shop.payments import (
     METHOD_LABELS,
@@ -21,6 +21,7 @@ from shop.payments import (
     methods_for,
     place_order,
     send_stars_invoice,
+    validate_order_promo,
 )
 from shop.state import STATE, alert_admin, check_rate_limit, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
@@ -568,6 +569,17 @@ async def pay_button(call: CallbackQuery, bot: Bot) -> None:
         if method not in dict(methods_for(order)):
             await call.answer("Этот способ оплаты недоступен.", show_alert=True)
             return
+        if is_order_pay_expired(order):
+            if not order.get("pay"):
+                update_order_status(order["id"], "expired")
+            await call.answer("Время на оплату заказа истекло. Оформите новый заказ.", show_alert=True)
+            return
+        promo_err = validate_order_promo(order)
+        if promo_err:
+            if not order.get("pay"):
+                update_order_status(order["id"], "expired")
+            await call.answer(promo_err[:200], show_alert=True)
+            return
         short = ensure_order_reserve(order)
         if short:
             await call.answer(f"К сожалению, «{short}» уже закончился. Оформите новый заказ.", show_alert=True)
@@ -596,24 +608,34 @@ async def pre_checkout(query: PreCheckoutQuery) -> None:
     if blocked:
         await query.answer(ok=False, error_message=m_reason[:200])
         return
-    order = get_order(query.invoice_payload)
-    ok = bool(
-        order
-        and order["status"] == "pending"
-        and order["user_id"] == query.from_user.id
-        and query.currency == "XTR"
-        and query.total_amount == order.get("stars")
-    )
-    err = "Заказ закрыт или не найден. Оформите его заново."
-    if ok:
-        asked: dict[str, int] = {}
-        for item in order.get("items", []):
-            asked[item["id"]] = asked.get(item["id"], 0) + int(item["qty"])
-            stock = available_stock(item["id"], exclude_order_id=order["id"])
-            if stock is not None and asked[item["id"]] > stock:
+    oid = query.invoice_payload
+    async with order_lock(oid):
+        order = get_order(oid)
+        ok = bool(
+            order
+            and order["status"] == "pending"
+            and order["user_id"] == query.from_user.id
+            and query.currency == "XTR"
+            and query.total_amount == order.get("stars")
+        )
+        err = "Заказ закрыт или не найден. Оформите его заново."
+        if ok and is_order_pay_expired(order, for_checkout=True):
+            if not order.get("pay"):
+                update_order_status(order["id"], "expired")
+            ok = False
+            err = "Время на оплату заказа истекло. Оформите его заново."
+        if ok:
+            promo_err = validate_order_promo(order)
+            if promo_err:
+                if not order.get("pay"):
+                    update_order_status(order["id"], "expired")
                 ok = False
-                err = f"К сожалению, «{item['name']}» закончился. Обновите корзину."
-                break
+                err = promo_err
+        if ok:
+            short = ensure_order_reserve(order)
+            if short:
+                ok = False
+                err = f"К сожалению, «{short}» закончился. Обновите корзину."
     await query.answer(ok=ok, error_message=None if ok else err)
 
 
@@ -623,10 +645,16 @@ async def stars_paid(message: Message, bot: Bot) -> None:
     oid = payment.invoice_payload
     async with order_lock(oid):
         order = get_order(oid)
-        if order and order["status"] == "pending":
+        if (
+            order
+            and order["status"] == "pending"
+            and order["user_id"] == message.from_user.id
+            and payment.currency == "XTR"
+            and int(payment.total_amount) == int(order.get("stars") or 0)
+        ):
             order["stars_charge"] = payment.telegram_payment_charge_id
-            await mark_paid(bot, order, "stars")
-            return
+            if await mark_paid(bot, order, "stars"):
+                return
 
     # деньги пришли, а заказа нет или он уже закрыт: возвращаем Stars автоматически
     try:
