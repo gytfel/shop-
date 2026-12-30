@@ -32,6 +32,8 @@ from shop.state import (
 
 ORDER_TTL = 24 * 3600      # неоплаченный заказ закрывается через сутки
 RESERVE_TTL = 15 * 60      # мягкий резерв ключей на время оформления оплаты (15 мин)
+PAY_INIT_TTL = 45 * 60     # окно для начала оплаты заказа (45 мин + 15 мин резерв = 1 ч максимум)
+PAY_WINDOW = 60 * 60       # максимальный горизонт резерва и оплаты заказа (1 ч)
 PAY_SIGN = "₽"
 
 _conn: sqlite3.Connection | None = None
@@ -876,14 +878,25 @@ def delete_promo(code: str) -> bool:
     return cur.rowcount > 0
 
 
-def promo_reserved(code: str, now: float | None = None) -> int:
+def promo_reserved(code: str, now: float | None = None, exclude_order_id: str | None = None) -> int:
+    """Считает активные pending-заказы, удерживающие промокод (пока заказ можно оплатить или уже выставлен счёт)."""
     now = now or time.time()
-    row = get_conn().execute(
-        "SELECT COUNT(*) AS cnt FROM orders "
-        "WHERE status = 'pending' AND promo = ? "
-        "AND MIN(created + ?, COALESCE(reserved_until, created + ?)) > ?",
-        (code, ORDER_TTL, RESERVE_TTL, now),
-    ).fetchone()
+    if exclude_order_id:
+        row = get_conn().execute(
+            "SELECT COUNT(*) AS cnt FROM orders "
+            "WHERE status = 'pending' AND promo = ? AND id != ? "
+            "AND created + ? > ? "
+            "AND (created + ? > ? OR pay_json != '[]')",
+            (code, exclude_order_id, ORDER_TTL, now, PAY_WINDOW, now),
+        ).fetchone()
+    else:
+        row = get_conn().execute(
+            "SELECT COUNT(*) AS cnt FROM orders "
+            "WHERE status = 'pending' AND promo = ? "
+            "AND created + ? > ? "
+            "AND (created + ? > ? OR pay_json != '[]')",
+            (code, ORDER_TTL, now, PAY_WINDOW, now),
+        ).fetchone()
     return int(row["cnt"] or 0)
 
 
@@ -1695,12 +1708,18 @@ def all_raw_stocks() -> dict[str, int]:
     return {r["product_id"]: int(r["cnt"] or 0) for r in rows}
 
 
-def commit_paid_order(order: dict, method: str, build_parts_fn) -> tuple[bool, list[dict], list[str], dict[str, int | None]]:
+def commit_paid_order(
+    order: dict,
+    method: str,
+    build_parts_fn,
+    *,
+    enforce_promo: bool = False,
+) -> tuple[bool, list[dict], list[str], dict[str, int | None]]:
     """
     Атомарно в одной SQLite-транзакции:
     1) проверяет, что заказ ещё pending;
     2) забирает FIFO-аккаунты/ключи и записывает их хеши в delivery_issued;
-    3) увеличивает счётчик использований промокода;
+    3) атомарно проверяет и увеличивает счётчик использований промокода;
     4) переводит заказ в paid и сохраняет выдачу.
     Возвращает (applied, parts, manual, remaining_stocks).
     """
@@ -1711,13 +1730,22 @@ def commit_paid_order(order: dict, method: str, build_parts_fn) -> tuple[bool, l
         if not row or row["status"] != "pending":
             return False, [], [], {}
 
+        pcode = order.get("promo")
+        if pcode:
+            cur = conn.execute(
+                "UPDATE promos SET used = used + 1 WHERE code = ? "
+                "AND (limit_cnt = 0 OR used < limit_cnt) "
+                "AND (expires = 0 OR expires > ?)",
+                (pcode, now),
+            )
+            if cur.rowcount == 0:
+                if enforce_promo:
+                    return False, [], [], {}
+                conn.execute("UPDATE promos SET used = used + 1 WHERE code = ?", (pcode,))
+
         order["status"] = "paid"
         order["paid_via"] = method
         order["paid_at"] = now
-
-        pcode = order.get("promo")
-        if pcode:
-            conn.execute("UPDATE promos SET used = used + 1 WHERE code = ?", (pcode,))
 
         def pop_items_in_tx(pid: str, qty: int) -> tuple[dict, list]:
             prow = conn.execute("SELECT * FROM delivery_products WHERE product_id = ?", (pid,)).fetchone()
