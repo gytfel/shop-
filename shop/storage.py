@@ -142,7 +142,8 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             expires REAL NOT NULL DEFAULT 0,
             min_total INTEGER NOT NULL DEFAULT 0,
             owner_id INTEGER NOT NULL DEFAULT 0,
-            source TEXT NOT NULL DEFAULT ''
+            source TEXT NOT NULL DEFAULT '',
+            order_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS orders (
@@ -250,6 +251,7 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
         ("promos", (
             ("owner_id", "INTEGER NOT NULL DEFAULT 0"),
             ("source", "TEXT NOT NULL DEFAULT ''"),
+            ("order_id", "TEXT NOT NULL DEFAULT ''"),
         )),
         ("orders", (
             ("review_asked", "INTEGER NOT NULL DEFAULT 0"),
@@ -263,6 +265,7 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referrer_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_source ON users(source)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_promos_owner ON promos(owner_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_promos_order_id ON promos(order_id)")
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')")
     conn.commit()
     _conn = conn
@@ -714,7 +717,7 @@ def grant_referral_promo_for_order(order_id: str, now: float | None = None) -> d
     conn = get_conn()
     with conn:
         o = conn.execute(
-            "SELECT id, user_id, total, status, ref_rewarded FROM orders WHERE id = ?",
+            "SELECT id, user_id, total, stars, paid_via, status, ref_rewarded FROM orders WHERE id = ?",
             (order_id,),
         ).fetchone()
         if not o or o["status"] != "paid" or int(o["ref_rewarded"] or 0) != 0:
@@ -722,6 +725,12 @@ def grant_referral_promo_for_order(order_id: str, now: float | None = None) -> d
         total = int(o["total"] or 0)
         if total <= 0:
             return None
+        paid_via = str(o["paid_via"] or "")
+        stars_paid = int(o["stars"] or 0)
+        base_total = total
+        if paid_via == "stars" and stars_paid > 0:
+            stars_rub = max(1, round(stars_paid * current_stars_rate()))
+            base_total = min(total, stars_rub)
         buyer_id = int(o["user_id"])
         u = conn.execute("SELECT referrer_id FROM users WHERE id = ?", (buyer_id,)).fetchone()
         if not u or u["referrer_id"] is None:
@@ -729,16 +738,36 @@ def grant_referral_promo_for_order(order_id: str, now: float | None = None) -> d
         referrer_id = int(u["referrer_id"])
         if referrer_id <= 0 or referrer_id == buyer_id:
             return None
-        reward = max(1, (total * pct) // 100)
+        reward = max(1, (base_total * pct) // 100)
         code = _gen_unique_promo_code(conn, "REF")
         expires = now + 60 * 86400
         conn.execute(
-            "INSERT INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source) "
-            "VALUES(?, 'fix', ?, 1, 0, ?, 0, ?, 'ref')",
-            (code, reward, expires, referrer_id),
+            "INSERT INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source, order_id) "
+            "VALUES(?, 'fix', ?, 1, 0, ?, 0, ?, 'ref', ?)",
+            (code, reward, expires, referrer_id, order_id),
         )
         conn.execute("UPDATE orders SET ref_rewarded = 1 WHERE id = ?", (order_id,))
     return {"referrer_id": referrer_id, "code": code, "value": reward, "pct": pct, "order_id": order_id}
+
+
+def revoke_referral_promos_for_order(order_id: str) -> list[str]:
+    """Аннулирует неиспользованные реферальные промокоды, выданные за указанный заказ (при возврате)."""
+    oid = (order_id or "").strip()
+    if not oid:
+        return []
+    conn = get_conn()
+    with conn:
+        rows = conn.execute(
+            "SELECT code FROM promos WHERE source = 'ref' AND order_id = ? AND used = 0",
+            (oid,),
+        ).fetchall()
+        codes = [r["code"] for r in rows]
+        if codes:
+            conn.execute(
+                "DELETE FROM promos WHERE source = 'ref' AND order_id = ? AND used = 0",
+                (oid,),
+            )
+    return codes
 
 
 def claim_sub_bonus_promo(user_id: int, kind: str, value: int, now: float | None = None) -> tuple[str, bool]:
@@ -823,6 +852,7 @@ def _row_to_promo(row: sqlite3.Row) -> dict:
         "min_total": int(row["min_total"]),
         "owner_id": int(row["owner_id"] or 0),
         "source": row["source"] or "",
+        "order_id": row["order_id"] or "",
     }
 
 
@@ -855,8 +885,8 @@ def save_promo(promo: dict) -> None:
     conn = get_conn()
     with conn:
         conn.execute(
-            "INSERT OR REPLACE INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO promos(code, kind, value, limit_cnt, used, expires, min_total, owner_id, source, order_id) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 promo["code"],
                 promo["kind"],
@@ -867,6 +897,7 @@ def save_promo(promo: dict) -> None:
                 int(promo.get("min_total", 0)),
                 int(promo.get("owner_id", 0)),
                 str(promo.get("source") or ""),
+                str(promo.get("order_id") or ""),
             ),
         )
 
