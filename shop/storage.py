@@ -129,7 +129,8 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             unsub INTEGER NOT NULL DEFAULT 0,
             referrer_id INTEGER,
             source TEXT NOT NULL DEFAULT '',
-            sub_promo TEXT NOT NULL DEFAULT ''
+            sub_promo TEXT NOT NULL DEFAULT '',
+            ref_code TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_users_unsub ON users(unsub);
 
@@ -247,6 +248,7 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
             ("referrer_id", "INTEGER"),
             ("source", "TEXT NOT NULL DEFAULT ''"),
             ("sub_promo", "TEXT NOT NULL DEFAULT ''"),
+            ("ref_code", "TEXT NOT NULL DEFAULT ''"),
         )),
         ("promos", (
             ("owner_id", "INTEGER NOT NULL DEFAULT 0"),
@@ -264,6 +266,7 @@ def init_db(path: Path | str | None = None) -> sqlite3.Connection:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referrer_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_source ON users(source)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref_code ON users(ref_code) WHERE ref_code != ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_promos_owner ON promos(owner_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_promos_order_id ON promos(order_id)")
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')")
@@ -648,6 +651,54 @@ def user_counts() -> tuple[int, int]:
 def active_user_ids() -> list[int]:
     rows = get_conn().execute("SELECT id FROM users WHERE unsub = 0").fetchall()
     return [int(r["id"]) for r in rows]
+
+
+_REF_CODE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
+
+
+def get_or_create_user_ref_code(user_id: int) -> str:
+    """Возвращает постоянный короткий реферальный код пользователя (не раскрывает Telegram ID)."""
+    uid = int(user_id)
+    if uid <= 0:
+        return ""
+    conn = get_conn()
+    row = conn.execute("SELECT ref_code FROM users WHERE id = ?", (uid,)).fetchone()
+    if row and (row["ref_code"] or "").strip():
+        return str(row["ref_code"]).strip()
+    now = time.time()
+    with conn:
+        if row is None:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(id, name, username, joined, unsub) VALUES(?, '', '', ?, 0)",
+                (uid, now),
+            )
+        cur_row = conn.execute("SELECT ref_code FROM users WHERE id = ?", (uid,)).fetchone()
+        if cur_row and (cur_row["ref_code"] or "").strip():
+            return str(cur_row["ref_code"]).strip()
+        for length in (8, 8, 8, 8, 10, 12):
+            code = "".join(secrets.choice(_REF_CODE_ALPHABET) for _ in range(length))
+            try:
+                cur = conn.execute(
+                    "UPDATE users SET ref_code = ? WHERE id = ? AND (ref_code = '' OR ref_code IS NULL)",
+                    (code, uid),
+                )
+                if cur.rowcount > 0:
+                    return code
+                again = conn.execute("SELECT ref_code FROM users WHERE id = ?", (uid,)).fetchone()
+                if again and (again["ref_code"] or "").strip():
+                    return str(again["ref_code"]).strip()
+            except sqlite3.IntegrityError:
+                continue
+    return ""
+
+
+def resolve_referrer_by_code(code: str) -> int | None:
+    """Находит Telegram ID владельца реферальной ссылки по короткому коду r_<code>."""
+    c = (code or "").strip().lower()
+    if not (4 <= len(c) <= 24) or not c.isalnum():
+        return None
+    row = get_conn().execute("SELECT id FROM users WHERE ref_code = ?", (c,)).fetchone()
+    return int(row["id"]) if row else None
 
 
 def set_user_referrer(user_id: int, referrer_id: int) -> bool:
