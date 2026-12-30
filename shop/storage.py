@@ -2096,7 +2096,12 @@ def run_db_maintenance(
     return summary
 
 
-async def collect_system_health(*, check_api: bool = True, now: float | None = None) -> dict:
+async def collect_system_health(
+    *,
+    check_api: bool = True,
+    check_external: bool | None = None,
+    now: float | None = None,
+) -> dict:
     """Собирает срез здоровья VPS/базы/API/RAM/бэкапа и список активных проблем."""
     now = time.time() if now is None else float(now)
     issues: dict[str, str] = {}
@@ -2165,6 +2170,46 @@ async def collect_system_health(*, check_api: bool = True, now: float | None = N
     else:
         api_info = {"ok": True, "detail": "не проверялось"}
 
+    # 4b. Внешний HTTPS API (Caddy + SSL + DNS) — проверяем, когда локальный API работает
+    ext_api_info = {"ok": True, "detail": "не проверялось", "url": ""}
+    want_ext = check_api if check_external is None else bool(check_external)
+    if want_ext and api_info["ok"]:
+        ext_base = ""
+        try:
+            if CATALOG_FILE.exists():
+                cat_raw = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+                if isinstance(cat_raw, dict):
+                    ext_base = str(cat_raw.get("api_url") or "").strip().rstrip("/")
+        except Exception:
+            ext_base = ""
+        if ext_base.startswith("https://"):
+            ext_url = f"{ext_base}/api/health"
+            ext_api_info["url"] = ext_url
+            try:
+                session = get_http_session()
+                async with session.get(
+                    ext_url,
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status != 200 or not isinstance(data, dict) or not data.get("ok"):
+                        ext_api_info = {"ok": False, "detail": f"HTTP {resp.status}", "url": ext_url}
+                        issues["ext_api"] = (
+                            f"Внешний HTTPS API ({ext_url}) ответил некорректно (HTTP {resp.status}). "
+                            "Проверьте Caddy и SSL-сертификат."
+                        )
+                    else:
+                        ext_api_info = {"ok": True, "detail": "OK", "url": ext_url}
+            except Exception as e:
+                ext_api_info = {"ok": False, "detail": str(e), "url": ext_url}
+                issues["ext_api"] = (
+                    f"Внешний HTTPS API ({ext_url}) недоступен (проверьте Caddy, домен и SSL): {e}"
+                )
+        else:
+            ext_api_info = {"ok": True, "detail": "не задан", "url": ""}
+    elif not api_info["ok"]:
+        ext_api_info = {"ok": False, "detail": "пропущено (локальный API недоступен)", "url": ""}
+
     # 5. Свежесть ежедневного бэкапа (предупреждаем, только если есть данные и бэкапа не было > 48 ч)
     backup_info = {"ok": True, "age_hours": None}
     try:
@@ -2194,6 +2239,7 @@ async def collect_system_health(*, check_api: bool = True, now: float | None = N
         "ram_mb": ram_mb,
         "ram_ok": ram_ok,
         "api": api_info,
+        "ext_api": ext_api_info,
         "backup": backup_info,
         "issues": issues,
     }
