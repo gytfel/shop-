@@ -26,6 +26,7 @@ from shop.payments import (
 from shop.state import STATE, alert_admin, check_rate_limit, escape_html_truncate, order_lock, shop_keyboard, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
+    get_or_create_user_ref_code,
     get_order,
     get_promo,
     get_review_by_order,
@@ -34,6 +35,7 @@ from shop.storage import (
     list_user_orders,
     list_user_personal_promos,
     ref_percent,
+    resolve_referrer_by_code,
     review_channel,
     save_review,
     set_user_referrer,
@@ -109,6 +111,12 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
     if args == "bonus":
         await state.clear()
         await cmd_bonus(message)
+        return
+    if args.startswith("r_"):
+        rid = resolve_referrer_by_code(args[2:])
+        if rid:
+            set_user_referrer(message.from_user.id, rid)
+        await start(message, state)
         return
     if args.startswith("ref_"):
         raw_rid = args[4:]
@@ -218,7 +226,8 @@ async def cmd_ref(message: Message) -> None:
     mkt = get_user_marketing(uid)
     pct = ref_percent()
     bot_uname = STATE.get("username") or ""
-    link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
+    ref_code = get_or_create_user_ref_code(uid) if bot_uname else ""
+    link = f"https://t.me/{bot_uname}?start=r_{ref_code}" if (bot_uname and ref_code) else ""
     promos = list_user_personal_promos(uid)
 
     lines = ["👥 <b>Реферальная программа и бонусы</b>\n"]
