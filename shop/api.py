@@ -33,6 +33,7 @@ from shop.state import BACKGROUND, STATE, alert_admin, check_rate_limit, order_l
 from shop.storage import (
     PAY_SIGN,
     count_user_pending_orders,
+    get_or_create_user_ref_code,
     get_order,
     get_user_marketing,
     is_maintenance_blocked,
@@ -342,7 +343,8 @@ async def api_my(request: web.Request) -> web.Response:
 
     mkt = get_user_marketing(user["id"])
     bot_uname = STATE.get("username") or ""
-    ref_link = f"https://t.me/{bot_uname}?start=ref_{user['id']}" if bot_uname else ""
+    ref_code = get_or_create_user_ref_code(user["id"]) if bot_uname else ""
+    ref_link = f"https://t.me/{bot_uname}?start=r_{ref_code}" if (bot_uname and ref_code) else ""
     sub_cfg = sub_bonus_config()
     sub_label = f"-{sub_cfg['value']}%" if sub_cfg["kind"] == "pct" else f"-{sub_cfg['value']} {PAY_SIGN}"
     personal_promos = [
