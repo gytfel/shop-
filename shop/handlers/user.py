@@ -23,7 +23,7 @@ from shop.payments import (
     send_stars_invoice,
     validate_order_promo,
 )
-from shop.state import STATE, alert_admin, check_rate_limit, escape_html_truncate, order_lock, shop_keyboard, webapp_menu_url
+from shop.state import STATE, alert_admin, check_rate_limit, escape_html_truncate, order_lock, webapp_menu_url
 from shop.storage import (
     PAY_SIGN,
     get_or_create_user_ref_code,
@@ -34,6 +34,7 @@ from shop.storage import (
     is_maintenance_blocked,
     list_user_orders,
     list_user_personal_promos,
+    public_review_summary,
     ref_percent,
     resolve_referrer_by_code,
     review_channel,
@@ -46,6 +47,7 @@ from shop.storage import (
     touch_user,
     update_order_status,
     verify_sub_bonus_claim,
+    welcome_text,
 )
 
 router = Router()
@@ -142,22 +144,84 @@ async def start_link(message: Message, command: CommandObject, state: FSMContext
     await place_order(message, bot, {"items": items})
 
 
+def _start_keyboard() -> InlineKeyboardMarkup:
+    _, sup_url = support_contact()
+    sup_btn = (
+        InlineKeyboardButton(text="💬 Поддержка", url=sup_url)
+        if sup_url
+        else InlineKeyboardButton(text="💬 Поддержка", web_app=WebAppInfo(url=webapp_menu_url("support")))
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=webapp_menu_url()))],
+        [
+            InlineKeyboardButton(text="🎁 Бонусы и скидки", web_app=WebAppInfo(url=webapp_menu_url("bonus"))),
+            sup_btn,
+        ],
+    ])
+
+
+def _build_welcome_text(catalog: dict) -> str:
+    shop_name = str(catalog.get("shop_name") or "Магазин").strip()
+    custom = welcome_text()
+    if custom:
+        return html.escape(custom).replace("{shop_name}", html.escape(shop_name))
+
+    lines = [
+        f"✨ <b>Добро пожаловать в «{html.escape(shop_name)}»!</b>",
+        "",
+        "Готовые доступы, подписки и цифровые товары — <b>быстро, удобно и без переплат</b>. "
+        "Выбираете нужный вариант, оплачиваете и пользуетесь уже через минуту.",
+        "",
+        "<blockquote>"
+        "⚡ <b>Мгновенная выдача 24/7</b> — данные приходят сразу после оплаты\n"
+        "🔐 <b>Только в одни руки</b> — уникальный доступ закрепляется за вами\n"
+        "💎 <b>Всё внутри Telegram</b> — витрина, оплата и доступы в личном кабинете\n"
+        "💬 <b>Поддержка на связи</b> — быстро поможем с любым вопросом"
+        "</blockquote>",
+    ]
+
+    pct = ref_percent()
+    sub = sub_bonus_config()
+    sub_on = bool(sub.get("channel"))
+    if sub_on and pct > 0:
+        lines.append(
+            f"\n🎁 <b>Скидки для вас:</b> промокод <b>{_sub_bonus_label(sub)}</b> за подписку на канал "
+            f"и <b>{pct}%</b> промокодом от заказов друзей."
+        )
+    elif pct > 0:
+        lines.append(
+            f"\n🎁 <b>Приятный бонус:</b> приглашайте друзей и получайте промокод на <b>{pct}%</b> от каждого их заказа."
+        )
+    elif sub_on:
+        lines.append(
+            f"\n🎁 <b>Скидка {_sub_bonus_label(sub)}</b> за подписку на канал — заберите промокод в разделе «Бонусы»."
+        )
+
+    rev = public_review_summary()
+    if rev["count"] >= 3 and rev["avg"] >= 4.0:
+        avg_s = f"{rev['avg']:.1f}".replace(".", ",")
+        lines.append(f"⭐ <b>Оценка покупателей:</b> {avg_s} из 5 ({rev['count']} отз.) — отзывы внутри витрины.")
+
+    lines.append("\n👇 Нажмите <b>«Открыть магазин»</b> ниже — актуальный каталог и наличие уже ждут внутри.")
+    return "\n".join(lines)
+
+
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
     touch_user(message.from_user)
     catalog, _ = await read_catalog()
-    await message.answer(
-        f"Добро пожаловать в «{html.escape(catalog['shop_name'])}»!\nНажмите кнопку Open рядом со строкой ввода, чтобы открыть каталог.",
-        reply_markup=shop_keyboard(),
-    )
+    await message.answer(_build_welcome_text(catalog), reply_markup=_start_keyboard())
 
 
 @router.message(Command("shop"))
 async def shop(message: Message) -> None:
     touch_user(message.from_user)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=webapp_menu_url()))]])
-    await message.answer("Нажмите кнопку ниже или кнопку Open рядом со строкой ввода:", reply_markup=kb)
+    await message.answer(
+        "🛍 <b>Витрина открыта!</b>\n"
+        "Нажмите кнопку ниже, чтобы посмотреть товары, цены и актуальное наличие:",
+        reply_markup=_start_keyboard(),
+    )
 
 
 @router.message(Command("my"))
@@ -699,4 +763,8 @@ async def new_order(message: Message, bot: Bot) -> None:
 @router.message()
 async def fallback(message: Message) -> None:
     touch_user(message.from_user)
-    await message.answer("Каталог открывается кнопкой Open рядом со строкой ввода.", reply_markup=shop_keyboard())
+    await message.answer(
+        "🛍 Выбрать товар и оформить заказ можно прямо в магазине — нажмите кнопку ниже.\n"
+        "Если нужен совет или помощь, напишите в поддержку.",
+        reply_markup=_start_keyboard(),
+    )
