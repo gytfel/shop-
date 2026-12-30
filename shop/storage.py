@@ -498,6 +498,17 @@ def sub_bonus_config() -> dict:
 
 DEFAULT_SUPPORT_CONTACT = "@gytfelsupport"
 DEFAULT_MAINTENANCE_MSG = "Идут технические работы. Оформление новых заказов временно приостановлено — скоро вернёмся."
+DEFAULT_BOT_DESCRIPTION = (
+    "✨ Готовые доступы, подписки и цифровые товары прямо в Telegram — быстро, удобно и без переплат.\n\n"
+    "⚡ Автовыдача 24/7 — данные приходят сразу после оплаты\n"
+    "🔐 Только в одни руки — личный доступ закрепляется за вами\n"
+    "🎁 Скидки и бонусы — промокоды за друзей и акции внутри\n"
+    "💬 Поддержка на связи — поможем с любым вопросом\n\n"
+    "Нажмите кнопку ниже, чтобы открыть каталог и актуальное наличие 👇"
+)
+DEFAULT_BOT_SHORT_DESCRIPTION = (
+    "⚡ Цифровые товары и доступы с автовыдачей 24/7 прямо в Telegram. Удобная витрина, бонусы и поддержка."
+)
 
 
 def maintenance_state() -> dict:
@@ -566,6 +577,39 @@ def set_welcome_text(text: str) -> str:
     clean = str(text or "").strip()[:1500]
     set_setting("welcome_text", clean)
     return clean
+
+
+def custom_bot_description() -> str:
+    """Пользовательское описание до нажатия START (пустая строка = шаблон по умолчанию)."""
+    return str(get_setting("bot_description", "") or "").strip()
+
+
+def effective_bot_description() -> str:
+    return (custom_bot_description() or DEFAULT_BOT_DESCRIPTION)[:512]
+
+
+def set_bot_description(text: str) -> str:
+    clean = str(text or "").strip()[:512]
+    set_setting("bot_description", clean)
+    return clean
+
+
+async def sync_bot_profile(bot: Bot, force: bool = False) -> None:
+    """Обновляет блок «Что умеет этот бот?» (до нажатия START) и «О себе» через Telegram Bot API."""
+    desc = effective_bot_description()
+    short_desc = DEFAULT_BOT_SHORT_DESCRIPTION[:120]
+    if force or get_setting("synced_bot_desc", "") != desc:
+        try:
+            await bot.set_my_description(description=desc)
+            set_setting("synced_bot_desc", desc)
+        except Exception:
+            logging.exception("Не удалось обновить описание бота (set_my_description)")
+    if force or get_setting("synced_bot_short_desc", "") != short_desc:
+        try:
+            await bot.set_my_short_description(short_description=short_desc)
+            set_setting("synced_bot_short_desc", short_desc)
+        except Exception:
+            logging.exception("Не удалось обновить краткое описание бота (set_my_short_description)")
 
 
 def get_sheet_map() -> dict[str, str]:
