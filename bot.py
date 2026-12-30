@@ -75,6 +75,7 @@ async def main() -> None:
         BotCommand(command="photo", description="Сменить фото товара"),
         BotCommand(command="delete", description="Удалить товар"),
         BotCommand(command="shopname", description="Название магазина"),
+        BotCommand(command="welcome", description="Текст приветствия /start"),
         BotCommand(command="banner", description="Баннер витрины"),
         BotCommand(command="caticon", description="Иконка категории"),
     ]
